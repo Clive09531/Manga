@@ -1,0 +1,108 @@
+#agy-manga-overlay-root {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2147483640;
+  overflow: hidden;
+  transition: opacity 0.12s ease;
+}
+
+#agy-manga-overlay-stage {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+#agy-manga-overlay-root.agy-hidden,
+#agy-manga-overlay-root.agy-capturing {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+  transition: none !important;
+}
+
+#agy-manga-overlay-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.agy-bubble-box {
+  fill: rgba(108, 140, 255, 0.05);
+  stroke: rgba(108, 140, 255, 0.62);
+  stroke-width: 2.2;
+  vector-effect: non-scaling-stroke;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: fill 0.14s, stroke 0.14s, stroke-width 0.14s;
+}
+
+.agy-bubble-box:hover,
+.agy-bubble-box.agy-active {
+  fill: rgba(245, 185, 91, 0.2);
+  stroke: #f5b95b;
+  stroke-width: 3.2;
+}
+
+.agy-sfx-box {
+  fill: rgba(245, 185, 91, 0.04);
+  stroke: rgba(245, 185, 91, 0.5);
+  stroke-dasharray: 6 4;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.agy-sfx-box.agy-active {
+  opacity: 1;
+  fill: rgba(245, 185, 91, 0.22);
+  stroke: #f5b95b;
+  stroke-width: 3;
+}
+
+#agy-manga-overlay-pins {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.agy-bubble-pin {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  min-width: 23px;
+  height: 23px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #4f73f8;
+  color: #ffffff;
+  font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 19px;
+  text-align: center;
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.12s, background 0.12s;
+  z-index: 2;
+}
+
+.agy-bubble-pin:hover,
+.agy-bubble-pin.agy-active {
+  background: #f5b95b;
+  color: #151821;
+  transform: translate(-50%, -50%) scale(1.18);
+  z-index: 5;
+}

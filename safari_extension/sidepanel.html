@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>日文漫畫即時文法伴讀 (Safari)</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <div class="sp-shell">
+    <!-- Safari Window / Drawer Bar -->
+    <div id="safari-bar" class="safari-bar">
+      <span class="safari-brand">漫 Safari 伴讀</span>
+      <div class="safari-bar-actions">
+        <button id="btn-push-layout" class="bar-btn" title="將網頁往左推開，避免側邊欄蓋住漫畫右側">
+          ⇄ 推開網頁
+        </button>
+        <button id="btn-popout" class="bar-btn" title="彈出成獨立伴讀小視窗，與 Safari 並排閱讀">
+          ⧉ 獨立視窗
+        </button>
+        <button id="btn-close-drawer" class="bar-btn bar-close" title="收起右側邊欄 (Option + S)">
+          ✕
+        </button>
+      </div>
+    </div>
+
+    <!-- Top Control Bar -->
+    <header class="sp-header">
+      <div class="sp-top-row">
+        <button id="btn-capture-now" class="btn btn-primary" title="擷取並解析目前網頁畫面 (Option + M)">
+          📸 解析目前畫面
+        </button>
+        <button id="btn-reanalyze" class="btn btn-secondary" title="忽略快取，重新解析目前畫面">
+          ↻ 重算
+        </button>
+        <select id="select-jlpt" title="文法解說程度">
+          <option value="N5">N5</option>
+          <option value="N4">N4</option>
+          <option value="N3" selected>N3</option>
+          <option value="N2">N2</option>
+          <option value="N1">N1</option>
+        </select>
+      </div>
+
+      <div class="sp-toggles-row">
+        <button id="btn-auto-follow" class="chip active" title="翻頁或滑動停下後自動擷取解析">
+          自動跟隨 ON
+        </button>
+        <button id="btn-markers" class="chip active" title="在網頁上顯示或隱藏氣泡編號框 (Option + H)">
+          氣泡標記
+        </button>
+        <button id="btn-furigana" class="chip active" title="顯示或隱藏漢字振假名">
+          振假名
+        </button>
+      </div>
+
+      <div class="sp-tabs">
+        <button class="tab-btn active" data-tab="study">即時解說</button>
+        <button class="tab-btn" data-tab="notebook">
+          生字本 <span id="nb-count" class="badge">0</span>
+        </button>
+        <button class="tab-btn" data-tab="settings">設定</button>
+      </div>
+    </header>
+
+    <!-- Connection Status Bar -->
+    <div id="conn-bar" class="conn-bar">
+      <span id="conn-dot" class="dot"></span>
+      <span id="conn-text">正在連線至本機伴讀服務…</span>
+    </div>
+
+    <!-- Panel 1: Live Study Cards -->
+    <main id="panel-study" class="sp-panel">
+      <div id="series-meta" class="series-meta hidden"></div>
+      <div id="study-body" class="study-body">
+        <div class="empty-hint">
+          在 Safari 打開 <strong>lulumiru.com</strong>（或任何線上日文漫畫），點擊上方「<strong>📸 解析目前畫面</strong>」或直接翻頁／滑動停下，即可在此即時看到繁中翻譯與文法拆解！
+        </div>
+      </div>
+    </main>
+
+    <!-- Panel 2: Shared Vocabulary & Grammar Notebook -->
+    <main id="panel-notebook" class="sp-panel hidden">
+      <div class="nb-toolbar">
+        <input id="nb-search" type="search" placeholder="搜尋單字、讀音、釋義或原句…" />
+        <div class="nb-filters">
+          <button class="filter-pill active" data-type="">全部</button>
+          <button class="filter-pill" data-type="vocab">單字</button>
+          <button class="filter-pill" data-type="grammar">文法</button>
+        </div>
+        <div class="nb-exports">
+          <button class="btn btn-secondary btn-sm" data-export="anki_zip">匯出 Anki (含截圖 ZIP)</button>
+          <button class="btn btn-secondary btn-sm" data-export="anki_csv">Anki CSV</button>
+          <button class="btn btn-secondary btn-sm" data-export="markdown">Markdown</button>
+        </div>
+      </div>
+      <div id="nb-list" class="nb-list"></div>
+    </main>
+
+    <!-- Panel 3: Settings -->
+    <main id="panel-settings" class="sp-panel hidden">
+      <div class="settings-wrap">
+        <div class="setting-box">
+          <h3>本機 Python 服務連線</h3>
+          <p class="hint">請先雙擊執行 <code>launch_chrome_service.command</code> 或 <code>launch.command</code>（Safari 與 Chrome 共用同一個本機服務）。</p>
+          <label>服務位址</label>
+          <div class="row-gap">
+            <input id="input-server-url" type="text" value="http://127.0.0.1:18765" />
+            <button id="btn-test-conn" class="btn btn-secondary btn-sm">測試連線</button>
+          </div>
+        </div>
+
+        <div class="setting-box">
+          <h3>線上翻頁與省流設定</h3>
+          <div class="row-between">
+            <span>滑動／翻頁停留幾秒後自動解析</span>
+            <select id="select-settle">
+              <option value="500">0.5 秒（靈敏）</option>
+              <option value="750" selected>0.75 秒（防快滑推薦）</option>
+              <option value="1000">1.0 秒（長慣性穩定）</option>
+              <option value="1400">1.4 秒</option>
+            </select>
+          </div>
+          <div class="row-between">
+            <span>僅讀快取（暫停新畫面呼叫 AI）</span>
+            <select id="select-cache-only">
+              <option value="false" selected>關閉</option>
+              <option value="true">開啟</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="setting-box">
+          <h3>Safari 快捷鍵</h3>
+          <div class="row-between"><span>開啟 / 收合右側邊欄</span><kbd>Option + S</kbd></div>
+          <div class="row-between"><span>立即解析目前畫面</span><kbd>Option + M</kbd></div>
+          <div class="row-between"><span>隱藏 / 顯示網頁氣泡標記</span><kbd>Option + H</kbd></div>
+        </div>
+      </div>
+    </main>
+
+    <div id="toast-box" class="toast-box"></div>
+  </div>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

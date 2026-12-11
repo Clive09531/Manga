@@ -1,0 +1,83 @@
+{
+  "manifest_version": 3,
+  "name": "日文漫畫即時文法伴讀 (Safari 版)",
+  "short_name": "漫畫文法伴讀",
+  "version": "1.0.0",
+  "description": "在 Safari 瀏覽 lulumiru.com 等線上日文漫畫時，於右側邊欄或獨立伴讀視窗即時顯示繁中翻譯、N5-N1 文法拆解、氣泡雙向高亮與共用生字本。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "96": "icons/icon96.png",
+    "128": "icons/icon128.png",
+    "256": "icons/icon256.png",
+    "512": "icons/icon512.png"
+  },
+  "action": {
+    "default_title": "開啟 / 收合日文漫畫文法伴讀側邊欄",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "permissions": [
+    "tabs",
+    "activeTab",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://lulumiru.com/*",
+        "https://*.lulumiru.com/*"
+      ],
+      "css": ["overlay.css"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "sidepanel.html",
+        "sidepanel.css",
+        "sidepanel.js",
+        "icons/*"
+      ],
+      "matches": ["<all_urls>"]
+    }
+  ],
+  "commands": {
+    "toggle-sidebar": {
+      "suggested_key": {
+        "default": "Alt+S",
+        "mac": "Alt+S"
+      },
+      "description": "開啟或收合 Safari 右側漫畫伴讀欄"
+    },
+    "capture-now": {
+      "suggested_key": {
+        "default": "Alt+M",
+        "mac": "Alt+M"
+      },
+      "description": "立即擷取並解析目前漫畫畫面"
+    },
+    "toggle-overlay": {
+      "suggested_key": {
+        "default": "Alt+H",
+        "mac": "Alt+H"
+      },
+      "description": "顯示或隱藏網頁上的氣泡編號框"
+    }
+  }
+}

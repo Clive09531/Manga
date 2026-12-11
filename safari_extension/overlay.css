@@ -1,0 +1,243 @@
+/* Safari Viewport Bubble Overlay + Universal Push-Layout + Docked Right Sidebar Drawer */
+
+html.agy-safari-pushed {
+  --agy-avail-vw: calc(100vw - var(--agy-drawer-width, 390px));
+  position: relative !important;
+  width: var(--agy-avail-vw) !important;
+  max-width: var(--agy-avail-vw) !important;
+  min-width: 0 !important;
+  margin-left: 0 !important;
+  margin-right: var(--agy-drawer-width, 390px) !important;
+  box-sizing: border-box !important;
+  overflow-x: hidden !important;
+}
+
+html.agy-safari-pushed > body {
+  width: 100% !important;
+  max-width: var(--agy-avail-vw) !important;
+  min-width: 0 !important;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+  box-sizing: border-box !important;
+}
+
+html.agy-safari-pushed [data-agy-pushed="fixed-span"] {
+  right: var(--agy-drawer-width, 390px) !important;
+  width: calc(100vw - var(--agy-drawer-width, 390px) - var(--agy-el-left, 0px)) !important;
+  max-width: calc(100vw - var(--agy-drawer-width, 390px) - var(--agy-el-left, 0px)) !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+}
+
+html.agy-safari-pushed [data-agy-pushed="fixed-center"] {
+  left: calc((100vw - var(--agy-drawer-width, 390px)) / 2) !important;
+  max-width: var(--agy-avail-vw) !important;
+  box-sizing: border-box !important;
+}
+
+html.agy-safari-pushed [data-agy-pushed="fixed-right"] {
+  margin-right: var(--agy-drawer-width, 390px) !important;
+}
+
+html.agy-safari-pushed [data-agy-pushed="flow-span"] {
+  width: calc(100vw - var(--agy-drawer-width, 390px) - var(--agy-el-left, 0px)) !important;
+  max-width: calc(100vw - var(--agy-drawer-width, 390px) - var(--agy-el-left, 0px)) !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+}
+
+html.agy-safari-pushed [data-agy-pushed="media-fit"] {
+  max-width: 100% !important;
+  height: auto !important;
+}
+
+#agy-manga-overlay-root {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2147483640;
+  overflow: hidden;
+  transition: opacity 0.12s ease;
+}
+
+#agy-manga-overlay-stage {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+#agy-manga-overlay-root.agy-hidden,
+#agy-manga-overlay-root.agy-capturing,
+#agy-manga-safari-drawer.agy-capturing,
+#agy-safari-edge-toggle.agy-capturing {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+  transition: none !important;
+}
+
+#agy-manga-overlay-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.agy-bubble-box {
+  fill: rgba(108, 140, 255, 0.05);
+  stroke: rgba(108, 140, 255, 0.62);
+  stroke-width: 2.2;
+  vector-effect: non-scaling-stroke;
+  pointer-events: auto;
+  cursor: pointer;
+  transition: fill 0.14s, stroke 0.14s, stroke-width 0.14s;
+}
+
+.agy-bubble-box:hover,
+.agy-bubble-box.agy-active {
+  fill: rgba(245, 185, 91, 0.2);
+  stroke: #f5b95b;
+  stroke-width: 3.2;
+}
+
+.agy-sfx-box {
+  fill: rgba(245, 185, 91, 0.04);
+  stroke: rgba(245, 185, 91, 0.5);
+  stroke-dasharray: 6 4;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.agy-sfx-box.agy-active {
+  opacity: 1;
+  fill: rgba(245, 185, 91, 0.22);
+  stroke: #f5b95b;
+  stroke-width: 3;
+}
+
+#agy-manga-overlay-pins {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.agy-bubble-pin {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  min-width: 23px;
+  height: 23px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #4f73f8;
+  color: #ffffff;
+  font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 19px;
+  text-align: center;
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.12s, background 0.12s;
+  z-index: 2;
+}
+
+.agy-bubble-pin:hover,
+.agy-bubble-pin.agy-active {
+  background: #f5b95b;
+  color: #151821;
+  transform: translate(-50%, -50%) scale(1.18);
+  z-index: 5;
+}
+
+/* Safari Docked Right Drawer */
+#agy-manga-safari-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  width: var(--agy-drawer-width, 390px);
+  height: 100vh;
+  background: #13161e;
+  border-left: 1px solid #2f3547;
+  box-shadow: -6px 0 24px rgba(0, 0, 0, 0.45);
+  z-index: 2147483646;
+  display: flex;
+  flex-direction: column;
+  transform: translateX(0);
+  transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+#agy-manga-safari-drawer.agy-drawer-closed {
+  transform: translateX(104%);
+  pointer-events: none;
+}
+
+#agy-manga-safari-resizer {
+  position: absolute;
+  top: 0;
+  left: -4px;
+  width: 8px;
+  height: 100%;
+  cursor: ew-resize;
+  z-index: 3;
+}
+
+#agy-manga-safari-resizer:hover,
+#agy-manga-safari-resizer.agy-dragging {
+  background: rgba(108, 140, 255, 0.45);
+}
+
+#agy-manga-safari-iframe {
+  width: 100%;
+  height: 100%;
+  border: none;
+  background: #13161e;
+  display: block;
+}
+
+/* Floating Right-Edge Toggle Handle (visible when drawer is collapsed) */
+#agy-safari-edge-toggle {
+  position: fixed;
+  right: 0;
+  top: 46%;
+  transform: translateY(-50%);
+  z-index: 2147483645;
+  background: linear-gradient(135deg, #4f73f8, #3858d6);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-right: none;
+  border-radius: 10px 0 0 10px;
+  padding: 9px 8px 9px 10px;
+  font-family: "PingFang TC", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 12.5px;
+  font-weight: 700;
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+  letter-spacing: 2px;
+  cursor: pointer;
+  box-shadow: -3px 3px 12px rgba(0, 0, 0, 0.35);
+  user-select: none;
+  transition: padding-right 0.14s ease, opacity 0.14s ease;
+}
+
+#agy-safari-edge-toggle:hover {
+  padding-right: 13px;
+  filter: brightness(1.08);
+}
+
+#agy-safari-edge-toggle.agy-edge-hidden {
+  opacity: 0;
+  pointer-events: none;
+}

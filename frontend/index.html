@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>日文漫畫即時文法翻譯閱讀器</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Toolbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-open-library" class="btn btn-secondary" title="檢視已開過的漫畫與已存 AI 快取進度">
+          書庫 <span id="library-badge" class="badge">0</span>
+        </button>
+        <button id="btn-open-file" class="btn btn-primary" title="開啟 PDF / CBZ / ZIP 漫畫檔">
+          開啟檔案
+        </button>
+        <button id="btn-open-folder" class="btn btn-secondary" title="開啟漫畫圖片資料夾">
+          開啟資料夾
+        </button>
+        <div class="divider-v"></div>
+        <div id="book-meta" class="book-meta hidden">
+          <span id="book-title" class="book-title" title=""></span>
+          <span id="ocr-mode-badge" class="pill-tag pill-cache hidden" title="此檔案已有內嵌 OCR 文字，直接傳送純文字給 AI 翻譯與解說，不消耗圖片辨識 Token">📄 OCR 純文字直譯</span>
+          <div class="page-nav">
+            <button id="btn-prev-visual" class="btn-icon" title="上一頁">▲</button>
+            <div class="page-jump">
+              <input id="input-page" type="number" min="1" value="1" aria-label="頁碼" />
+              <span class="page-total">/ <span id="page-total-num">0</span></span>
+            </div>
+            <button id="btn-next-visual" class="btn-icon" title="下一頁">▼</button>
+          </div>
+          <button id="btn-scroll-mode" class="chip-btn active" title="切換「連續垂直滑動」或「單頁翻頁」">垂直滑動 ↕</button>
+          <button id="btn-direction" class="chip-btn hidden" title="切換翻頁方向">右翻 ←下頁</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-toggle-cache-only" class="chip-btn" title="開啟後翻頁只讀已存快取，絕不自動呼叫 AI">
+          僅讀快取
+        </button>
+        <button id="btn-toggle-markers" class="chip-btn active" title="顯示或隱藏氣泡編號 (快捷鍵 H)">
+          氣泡標記 <kbd>H</kbd>
+        </button>
+        <button id="btn-toggle-furigana" class="chip-btn active" title="顯示或隱藏漢字振假名 (快捷鍵 R)">
+          振假名 <kbd>R</kbd>
+        </button>
+        <label class="select-wrap" title="調整文法與單字解說的日文程度">
+          <span>程度</span>
+          <select id="select-jlpt">
+            <option value="N5">N5</option>
+            <option value="N4">N4</option>
+            <option value="N3" selected>N3</option>
+            <option value="N2">N2</option>
+            <option value="N1">N1</option>
+          </select>
+        </label>
+        <button id="btn-reanalyze" class="btn btn-ghost hidden" title="忽略快取，依目前程度重新解析本頁">
+          ↻ 重算本頁
+        </button>
+        <div class="divider-v"></div>
+        <div class="tab-group" role="tablist">
+          <button class="tab-btn active" data-tab="study" role="tab">本頁解說</button>
+          <button class="tab-btn" data-tab="notebook" role="tab">
+            生字本 <span id="notebook-badge" class="badge">0</span>
+          </button>
+          <button class="tab-btn" data-tab="settings" role="tab">設定</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace">
+      <!-- Left Pane: Manga Viewer -->
+      <section id="left-pane" class="left-pane">
+        <!-- Empty Welcome State -->
+        <div id="welcome-view" class="welcome-view">
+          <div class="welcome-card">
+            <div class="welcome-icon">漫</div>
+            <h1>日文漫畫即時文法翻譯閱讀器</h1>
+            <p class="welcome-desc">
+              開啟本地 PDF、CBZ、ZIP 或圖片資料夾。開檔時會自動預掃描建立劇情大綱與人物譯名表，
+              翻頁即同步呈現繁中翻譯、N5–N1 文法拆解與雙向氣泡標記。
+            </p>
+            <div class="welcome-actions">
+              <button id="welcome-open-file" class="btn btn-primary btn-lg">開啟漫畫檔案（PDF / CBZ / ZIP）</button>
+              <button id="welcome-open-folder" class="btn btn-secondary btn-lg">開啟圖片資料夾</button>
+            </div>
+            <div class="path-open-row">
+              <input id="input-direct-path" type="text" placeholder="或貼上本機檔案／資料夾完整路徑直接開啟…" />
+              <button id="btn-open-path" class="btn btn-secondary">開啟路徑</button>
+            </div>
+            <div id="recent-books-section" class="recent-section hidden">
+              <h2>最近閱讀</h2>
+              <div id="recent-books-list" class="recent-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Manga Stage -->
+        <div id="reader-view" class="reader-view hidden">
+          <div id="canvas-scroll" class="canvas-scroll">
+            <div id="pages-stack" class="pages-stack vertical fit-width"></div>
+          </div>
+
+          <!-- Floating Bottom Controls -->
+          <div class="viewer-hud">
+            <div class="hud-group">
+              <button id="btn-fit-width" class="hud-btn active" title="適合欄寬">適寬</button>
+              <button id="btn-fit-height" class="hud-btn" title="適合視窗高度 (0)">適高</button>
+              <button id="btn-zoom-out" class="hud-btn" title="縮小 (-)">−</button>
+              <span id="zoom-label" class="zoom-label">適寬</span>
+              <button id="btn-zoom-in" class="hud-btn" title="放大 (+)">+</button>
+            </div>
+            <div class="hud-divider"></div>
+            <div id="prefetch-status" class="prefetch-status" title="本機已快取頁數">
+              快取：0 頁
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Resizable Split Gutter -->
+      <div id="split-gutter" class="split-gutter" title="拖曳調整左右寬度"></div>
+
+      <!-- Right Pane: Study / Notebook / Settings -->
+      <aside id="right-pane" class="right-pane">
+        <!-- Tab 1: Study / Page Analysis -->
+        <div id="panel-study" class="panel active">
+          <!-- API Key Missing Banner -->
+          <div id="banner-needs-key" class="alert-banner warning hidden">
+            <div>
+              <strong>尚未設定 Gemini API Key</strong>
+              <p>請前往「設定」輸入你的 Google AI Studio API Key，即可啟動整話上下文掃描與即時文法解說。</p>
+            </div>
+            <button id="btn-goto-settings" class="btn btn-primary btn-sm">前往設定</button>
+          </div>
+
+          <!-- Story Bible Status & Collapsible Reference -->
+          <div id="story-bible-bar" class="story-bible-bar hidden">
+            <div class="bible-header">
+              <div class="bible-status-left">
+                <span id="bible-dot" class="status-dot"></span>
+                <span id="bible-status-text">準備上下文掃描…</span>
+              </div>
+              <div class="bible-actions">
+                <button id="btn-toggle-batch" class="btn-link" title="預先把指定頁數範圍用 AI 跑完存起來，之後完全免 AI 閱讀">預存整話/區間</button>
+                <button id="btn-toggle-bible" class="btn-link hidden">檢視大綱與角色表</button>
+                <button id="btn-rescan-bible" class="btn-link" title="重新掃描整本劇情大綱">重掃</button>
+              </div>
+            </div>
+            <div id="bible-progress-track" class="progress-track hidden">
+              <div id="bible-progress-fill" class="progress-fill"></div>
+            </div>
+            <div id="batch-panel" class="batch-panel hidden">
+              <div class="batch-controls">
+                <span>預存頁碼：</span>
+                <input id="batch-start" type="number" min="1" value="1" />
+                <span>至</span>
+                <input id="batch-end" type="number" min="1" value="1" />
+                <button id="btn-batch-start" class="btn btn-primary btn-sm" type="button">開始預存</button>
+                <button id="btn-batch-stop" class="btn btn-secondary btn-sm hidden" type="button">暫停</button>
+                <button id="btn-sync-sidecar" class="btn btn-ghost btn-sm" type="button" title="立即將目前已存快取寫入漫畫同資料夾的 .manga-cache.json">同步快取檔</button>
+              </div>
+              <div id="batch-status-text" class="batch-status-text"></div>
+            </div>
+            <div id="bible-details" class="bible-details hidden"></div>
+          </div>
+
+          <!-- Study Content Body -->
+          <div id="study-body" class="study-body">
+            <div class="empty-hint">
+              請先從左側開啟一本漫畫，翻頁時此區將即時顯示該頁的氣泡翻譯、振假名與文法解析。
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Vocabulary & Grammar Notebook -->
+        <div id="panel-notebook" class="panel hidden">
+          <div class="notebook-toolbar">
+            <div class="notebook-search-row">
+              <input id="notebook-search" type="search" placeholder="搜尋單字、讀音、釋義、原句或書名…" />
+            </div>
+            <div class="notebook-filter-row">
+              <div class="pill-filters">
+                <button class="filter-pill active" data-type="">全部</button>
+                <button class="filter-pill" data-type="vocab">單字</button>
+                <button class="filter-pill" data-type="grammar">文法</button>
+              </div>
+              <select id="notebook-filter-jlpt" aria-label="篩選級數">
+                <option value="">全部級數</option>
+                <option value="N5">N5</option>
+                <option value="N4">N4</option>
+                <option value="N3">N3</option>
+                <option value="N2">N2</option>
+                <option value="N1">N1</option>
+                <option value="口語">口語</option>
+              </select>
+              <select id="notebook-filter-book" aria-label="篩選漫畫">
+                <option value="">全部漫畫</option>
+              </select>
+            </div>
+            <div class="notebook-export-row">
+              <span class="export-label">匯出：</span>
+              <button class="btn btn-secondary btn-sm" data-export="anki_zip" title="匯出 Anki CSV 與所有氣泡截圖檔">
+                Anki 媒體包 (ZIP)
+              </button>
+              <button class="btn btn-secondary btn-sm" data-export="anki_csv" title="匯出純文字 Anki CSV">
+                Anki CSV
+              </button>
+              <button class="btn btn-secondary btn-sm" data-export="markdown" title="匯出 Markdown 學習筆記">
+                Markdown
+              </button>
+            </div>
+          </div>
+          <div id="notebook-list" class="notebook-list"></div>
+        </div>
+
+        <!-- Tab 3: Settings -->
+        <div id="panel-settings" class="panel hidden">
+          <div class="settings-body">
+            <h2>引擎與閱讀設定</h2>
+
+            <div class="setting-card">
+              <h3>Gemini API 設定</h3>
+              <p class="setting-hint">
+                API Key 僅儲存在本機 <code>manga_reader/data/settings.json</code>，或由環境變數 <code>GEMINI_API_KEY</code> 讀取。
+              </p>
+              <div class="form-row">
+                <label for="setting-api-key">Gemini API Key</label>
+                <div class="key-input-wrap">
+                  <input id="setting-api-key" type="password" placeholder="輸入新的 AIza... API Key" autocomplete="off" />
+                  <button id="btn-toggle-key-vis" class="btn btn-ghost btn-sm" type="button">顯示</button>
+                </div>
+                <div id="api-key-status" class="field-status"></div>
+              </div>
+              <div class="form-row">
+                <label for="setting-model">Gemini 模型</label>
+                <div class="key-input-wrap">
+                  <select id="setting-model" style="flex: 1;">
+                    <option value="gemini-flash-latest">gemini-flash-latest（推薦：自動對應最新 Flash）</option>
+                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（高速低成本）</option>
+                    <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                    <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                    <option value="gemini-4-neon">gemini-4-neon</option>
+                    <option value="gemini-4-carbon">gemini-4-carbon</option>
+                  </select>
+                  <button id="btn-refresh-models" class="btn btn-secondary btn-sm" type="button" title="透過你的 API Key 即時查詢目前可用模型">
+                    偵測可用模型
+                  </button>
+                </div>
+                <div id="model-list-status" class="field-status"></div>
+              </div>
+              <div class="form-actions">
+                <button id="btn-save-settings" class="btn btn-primary">儲存設定</button>
+                <button id="btn-clear-key" class="btn btn-ghost btn-danger">清除已存 Key</button>
+              </div>
+            </div>
+
+            <div class="setting-card">
+              <h3>閱讀與學習偏好</h3>
+              <div class="form-row-inline">
+                <label for="setting-jlpt">預設文法程度</label>
+                <select id="setting-jlpt">
+                  <option value="N5">N5（初學詳解）</option>
+                  <option value="N4">N4（初級）</option>
+                  <option value="N3">N3（中級推薦）</option>
+                  <option value="N2">N2（中高級）</option>
+                  <option value="N1">N1（高級精簡）</option>
+                </select>
+              </div>
+              <div class="form-row-inline">
+                <label for="setting-prefetch">背景預讀頁數</label>
+                <select id="setting-prefetch">
+                  <option value="0">關閉（只解析目前頁）</option>
+                  <option value="1">往後預讀 1 頁</option>
+                  <option value="2" selected>往後預讀 2 頁（推薦）</option>
+                  <option value="3">往後預讀 3 頁</option>
+                </select>
+              </div>
+              <div class="form-row-inline">
+                <label for="setting-scroll-mode">閱讀翻頁方式</label>
+                <select id="setting-scroll-mode">
+                  <option value="vertical" selected>連續垂直滑動（推薦：免按換頁一路往下滑）</option>
+                  <option value="paged">傳統單頁翻頁</option>
+                </select>
+              </div>
+              <div class="form-row-inline">
+                <label for="setting-direction">單頁翻頁方向</label>
+                <select id="setting-direction">
+                  <option value="rtl">日漫右翻（← 下一頁 / → 上一頁）</option>
+                  <option value="ltr">一般左翻（→ 下一頁 / ← 上一頁）</option>
+                </select>
+              </div>
+              <div class="form-row-inline">
+                <label for="setting-theme">外觀主題</label>
+                <select id="setting-theme">
+                  <option value="dark">深色護眼（推薦）</option>
+                  <option value="light">淺色紙本</option>
+                </select>
+              </div>
+              <div class="form-row-inline">
+                <label for="setting-auto-manga-ocr">未 OCR 漫畫自動尋找／執行本機 MangaOCR</label>
+                <select id="setting-auto-manga-ocr">
+                  <option value="true" selected>開啟（優先開同目錄 - OCR.pdf，無則自動執行 MangaOCR）</option>
+                  <option value="false">關閉（直接開啟未 OCR 原檔）</option>
+                </select>
+              </div>
+              <div id="manga-ocr-env-status" class="field-status" style="padding: 4px 0 8px;"></div>
+              <div class="form-row-inline">
+                <label for="setting-prefer-ocr">已 OCR 化的 PDF 直接取用內嵌文字（免 AI 影像辨識）</label>
+                <select id="setting-prefer-ocr">
+                  <option value="true" selected>開啟（推薦：不傳圖片、速度最快且極省 Token）</option>
+                  <option value="false">關閉（強制傳送漫畫圖片重新辨識）</option>
+                </select>
+              </div>
+              <div class="form-row-inline">
+                <label for="setting-sidecar">隨漫畫自動保存 <code>.manga-cache.json</code> 快取檔</label>
+                <select id="setting-sidecar">
+                  <option value="true" selected>開啟（推薦：搬移檔案或換電腦也免重讀）</option>
+                  <option value="false">關閉（僅存於本機資料庫）</option>
+                </select>
+              </div>
+              <div class="form-row-inline">
+                <label for="setting-cache-only">僅讀快取模式（暫停自動呼叫 AI）</label>
+                <select id="setting-cache-only">
+                  <option value="false" selected>關閉（未快取頁自動以 AI 解析）</option>
+                  <option value="true">開啟（只讀已存結果，不消耗 API）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="setting-card">
+              <h3>快捷鍵一覽</h3>
+              <ul class="shortcut-list">
+                <li><span>翻頁（依翻頁方向）</span><span><kbd>←</kbd> <kbd>→</kbd></span></li>
+                <li><span>隱藏 / 顯示漫畫氣泡標記</span><span><kbd>H</kbd></span></li>
+                <li><span>隱藏 / 顯示漢字振假名</span><span><kbd>R</kbd></span></li>
+                <li><span>縮放漫畫 / 恢復適高</span><span><kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd></span></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- MangaOCR Running Modal -->
+    <div id="ocr-job-modal" class="lightbox hidden">
+      <div class="lightbox-backdrop"></div>
+      <div class="library-dialog" style="max-width: 520px;">
+        <div class="library-head">
+          <div>
+            <h2 id="ocr-job-title">正在執行本機 MangaOCR 文字辨識…</h2>
+            <p class="library-sub">
+              此檔案尚未經過 OCR 且資料夾內無現成 OCR 版。本機辨識嵌入文字層後，將自動開啟 <code>- OCR.pdf</code>（後續閱讀完全不耗圖片 Token）。
+            </p>
+          </div>
+        </div>
+        <div class="ocr-job-box">
+          <div class="ocr-job-msg-row">
+            <span id="ocr-job-msg">準備中…</span>
+            <strong id="ocr-job-pct">0%</strong>
+          </div>
+          <div class="progress-track" style="height: 8px; margin-top: 8px;">
+            <div id="ocr-job-progress-fill" class="progress-fill" style="width: 2%;"></div>
+          </div>
+        </div>
+        <div class="form-actions" style="justify-content: flex-end; margin-top: 4px;">
+          <button id="btn-ocr-skip-open" class="btn btn-secondary btn-sm" type="button">
+            跳過 OCR 直接開原檔
+          </button>
+          <button id="btn-ocr-cancel" class="btn btn-ghost btn-danger btn-sm" type="button">
+            取消
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Library Modal -->
+    <div id="library-modal" class="lightbox hidden">
+      <div id="library-backdrop" class="lightbox-backdrop"></div>
+      <div class="library-dialog">
+        <div class="library-head">
+          <div>
+            <h2>已讀漫畫書庫與 AI 快取</h2>
+            <p class="library-sub">所有已解析過的頁面與劇情大綱皆已永久保存，再次開啟直接秒讀、不重複呼叫 AI。</p>
+          </div>
+          <button id="library-close" class="btn btn-secondary btn-sm">關閉</button>
+        </div>
+        <div id="library-modal-list" class="library-modal-list"></div>
+      </div>
+    </div>
+
+    <!-- Lightbox for Crop Preview -->
+    <div id="lightbox" class="lightbox hidden">
+      <div class="lightbox-backdrop"></div>
+      <div class="lightbox-content">
+        <img id="lightbox-img" alt="氣泡原圖預覽" />
+        <button id="lightbox-close" class="btn btn-secondary">關閉</button>
+      </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div id="toast-container" class="toast-container"></div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
