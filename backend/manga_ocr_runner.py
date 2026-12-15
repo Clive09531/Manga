@@ -6,11 +6,21 @@ Workflow when opening an un-OCR'd manga file/folder:
 2. Otherwise, run the local MangaOCR pipeline (`300 DPI images -> mokuro -> add_text_layer`)
    in a managed background job with real-time progress updates, producing `<name> - OCR.pdf`,
    which the frontend then automatically opens.
+
+Multi-core notes (this version):
+- Step 1 (PDF -> PNG) renders pages in parallel with a process pool.
+- Step 2 (mokuro) splits the pages into N parts and runs N mokuro processes at once.
+  N defaults to 2; override with env var MANGA_OCR_WORKERS (1 = original behaviour).
+  Render workers: env var MANGA_OCR_RENDER_WORKERS (default min(4, cpu_count)).
+- IMPORTANT: because worker processes use "spawn" on macOS, the program entry point
+  (app.py) must keep its startup code inside `if __name__ == "__main__":`.
 """
 
 from __future__ import annotations
 
 import logging
+import math
+import multiprocessing
 import os
 import re
 import shutil
@@ -19,8 +29,9 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import pymupdf
 
@@ -262,6 +273,81 @@ def embed_mokuro_text_layer_pymupdf(
 _TQDM_PROGRESS_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
 
 
+# ---------------------------------------------------------------------------
+# Multi-core helpers
+# ---------------------------------------------------------------------------
+
+def _render_pages_worker(pdf_path: str, out_dir: str, start: int, end: int, dpi: int) -> int:
+    """Render pages [start, end) (0-based) to PNG. Runs in a separate process.
+
+    Each worker opens its own copy of the PDF: PyMuPDF documents can't be shared
+    across processes.
+    """
+    doc = pymupdf.open(pdf_path)
+    try:
+        for i in range(start, end):
+            pix = doc[i].get_pixmap(dpi=dpi, alpha=False)
+            pix.save(str(Path(out_dir) / f"page-{i + 1:04d}.png"))
+    finally:
+        doc.close()
+    return end - start
+
+
+def _read_lines(stream) -> Iterator[str]:
+    """Yield text lines from a byte stream, treating both \\n and \\r as separators
+    (tqdm updates its progress bar with \\r)."""
+    buf = bytearray()
+    while True:
+        chunk = stream.read(128)
+        if not chunk:
+            break
+        for b in chunk:
+            if b in (10, 13):
+                if buf:
+                    line = buf.decode("utf-8", errors="replace").strip()
+                    buf.clear()
+                    if line:
+                        yield line
+            else:
+                buf.append(b)
+    if buf:
+        line = buf.decode("utf-8", errors="replace").strip()
+        if line:
+            yield line
+
+
+def _split_pages(
+    book_img_dir: Path, work_dir: Path, base_name: str, n: int
+) -> list[tuple[Path, int]]:
+    """Move page PNGs into `n` separate mokuro parent dirs.
+
+    Returns [(parent_dir, page_count), ...]. Page file names stay globally unique
+    (page-0001.png ...), so merged JSON results sort back into the original order.
+    """
+    pages = sorted(book_img_dir.glob("page-*.png"))
+    n = max(1, min(n, len(pages)))
+    size = math.ceil(len(pages) / n)
+    parts: list[tuple[Path, int]] = []
+    for k in range(n):
+        chunk = pages[k * size:(k + 1) * size]
+        if not chunk:
+            break
+        parent = work_dir / f"part{k}"
+        vol = parent / base_name
+        vol.mkdir(parents=True)
+        for p in chunk:
+            p.rename(vol / p.name)
+        parts.append((parent, len(chunk)))
+    return parts
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
 class MangaOCRJobManager:
     """Manages background MangaOCR conversion jobs with live progress and cancellation."""
 
@@ -274,7 +360,7 @@ class MangaOCRJobManager:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._by_source: dict[str, str] = {}
         self._cancel_events: dict[str, threading.Event] = {}
-        self._procs: dict[str, subprocess.Popen[Any]] = {}
+        self._procs: dict[str, list[subprocess.Popen[Any]]] = {}
         self._custom_runner = custom_runner
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
@@ -340,12 +426,12 @@ class MangaOCRJobManager:
             ev = self._cancel_events.get(job_id)
             if ev:
                 ev.set()
-            proc = self._procs.get(job_id)
-            if proc and proc.poll() is None:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+            for proc in self._procs.get(job_id, []):
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
             if job["status"] == "running":
                 job["status"] = "cancelled"
                 job["message"] = "已取消 MangaOCR 轉換。"
@@ -409,27 +495,46 @@ class MangaOCRJobManager:
             # ---- Step 1/3: Export 300-DPI page PNGs (& prepare base PDF if input was CBZ/folder) ----
             base_pdf_path = source_path
             if source_path.is_file() and source_path.suffix.lower() == ".pdf":
-                pdf_doc = pymupdf.open(str(source_path))
-                try:
-                    total_pages = len(pdf_doc)
-                    self._update_job(job_id, {"total_pages": total_pages})
-                    for idx, page in enumerate(pdf_doc, start=1):
+                # Parallel rendering: each worker process renders a batch of pages.
+                with pymupdf.open(str(source_path)) as _d:
+                    total_pages = len(_d)
+                self._update_job(job_id, {"total_pages": total_pages})
+
+                batch = 8
+                render_workers = min(
+                    _env_int("MANGA_OCR_RENDER_WORKERS", min(4, os.cpu_count() or 2)),
+                    max(1, math.ceil(total_pages / batch)),
+                )
+                ctx = multiprocessing.get_context("spawn")
+                done = 0
+                with ProcessPoolExecutor(max_workers=render_workers, mp_context=ctx) as pool:
+                    futs = [
+                        pool.submit(
+                            _render_pages_worker,
+                            str(source_path),
+                            str(book_img_dir),
+                            s,
+                            min(s + batch, total_pages),
+                            300,
+                        )
+                        for s in range(0, total_pages, batch)
+                    ]
+                    for fut in as_completed(futs):
                         if cancel_ev.is_set():
+                            for f in futs:
+                                f.cancel()
                             return
-                        pix = page.get_pixmap(dpi=300, alpha=False)
-                        pix.save(str(book_img_dir / f"page-{idx:04d}.png"))
-                        pct = 2 + int(round((idx / max(1, total_pages)) * 18))
+                        done += fut.result()
+                        pct = 2 + int(round((done / max(1, total_pages)) * 18))
                         self._update_job(
                             job_id,
                             {
                                 "step": 1,
-                                "current_page": idx,
+                                "current_page": done,
                                 "progress_percent": pct,
-                                "message": f"1/3 正在將 PDF 轉為高解析圖片（{idx} / {total_pages} 頁）…",
+                                "message": f"1/3 正在將 PDF 轉為高解析圖片（{done} / {total_pages} 頁）…",
                             },
                         )
-                finally:
-                    pdf_doc.close()
             else:
                 # Input is CBZ / ZIP / image folder: export images + build clean base PDF
                 src_doc = MangaDocument(source_path)
@@ -472,7 +577,7 @@ class MangaOCRJobManager:
             if cancel_ev.is_set():
                 return
 
-            # ---- Step 2/3: Run mokuro ----
+            # ---- Step 2/3: Run mokuro (possibly several processes in parallel) ----
             self._update_job(
                 job_id,
                 {
@@ -487,52 +592,91 @@ class MangaOCRJobManager:
             env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
             env["PYTHONUNBUFFERED"] = "1"
 
-            proc = subprocess.Popen(
-                [
-                    env_info["mokuro_bin"],
-                    "--parent_dir",
-                    str(img_parent),
-                    "--disable_confirmation",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                env=env,
-            )
+            # Short books aren't worth loading the model several times.
+            n_workers = _env_int("MANGA_OCR_WORKERS", 2) if total_pages >= 40 else 1
+            parts = _split_pages(book_img_dir, work_dir, base_name, n_workers)
+            if not parts:
+                raise RuntimeError("沒有可供辨識的頁面圖片。")
+            # Avoid every mokuro process trying to use all cores at once.
+            env["OMP_NUM_THREADS"] = str(max(1, (os.cpu_count() or 4) // len(parts)))
+
+            procs: list[subprocess.Popen[Any]] = []
+            for parent, _count in parts:
+                procs.append(
+                    subprocess.Popen(
+                        [
+                            env_info["mokuro_bin"],
+                            "--parent_dir",
+                            str(parent),
+                            "--disable_confirmation",
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        env=env,
+                    )
+                )
             with self._lock:
-                self._procs[job_id] = proc
+                self._procs[job_id] = procs
 
+            done_per = [0] * len(parts)
             output_tail: list[str] = []
-            buf = bytearray()
-            assert proc.stdout is not None
-            while True:
-                chunk = proc.stdout.read(128)
-                if not chunk:
-                    break
-                for b in chunk:
-                    if b in (10, 13):  # \n or \r (tqdm updates use \r)
-                        if buf:
-                            line = buf.decode("utf-8", errors="replace").strip()
-                            buf.clear()
-                            if line:
-                                output_tail.append(line)
-                                if len(output_tail) > 25:
-                                    output_tail.pop(0)
-                                self._parse_mokuro_progress(job_id, line)
-                    else:
-                        buf.append(b)
 
-            ret = proc.wait()
+            def _pump(i: int, proc: subprocess.Popen[Any], size: int) -> None:
+                assert proc.stdout is not None
+                for line in _read_lines(proc.stdout):
+                    output_tail.append(line)
+                    del output_tail[:-25]
+                    for m in _TQDM_PROGRESS_RE.finditer(line):
+                        cur_val = int(m.group(1))
+                        tot_val = int(m.group(2))
+                        if tot_val == size:  # only this part's page counter
+                            done_per[i] = max(done_per[i], cur_val)
+                            all_done = sum(done_per)
+                            pct = 22 + int(round((all_done / max(1, total_pages)) * 68))
+                            self._update_job(
+                                job_id,
+                                {
+                                    "step": 2,
+                                    "current_page": all_done,
+                                    "total_pages": total_pages,
+                                    "progress_percent": min(90, max(22, pct)),
+                                    "message": (
+                                        f"2/3 正在執行 MangaOCR (mokuro) 日文辨識："
+                                        f"{all_done} / {total_pages} 頁…"
+                                    ),
+                                },
+                            )
+                            break
+
+            pumps = [
+                threading.Thread(
+                    target=_pump, args=(i, p, parts[i][1]), daemon=True, name=f"mokuro-pump-{i}"
+                )
+                for i, p in enumerate(procs)
+            ]
+            for t in pumps:
+                t.start()
+            rets = [p.wait() for p in procs]
+            for t in pumps:
+                t.join(timeout=5)
             with self._lock:
                 self._procs.pop(job_id, None)
 
             if cancel_ev.is_set():
                 return
-            if ret != 0:
+            if any(r != 0 for r in rets):
                 tail_msg = " | ".join(output_tail[-4:])
-                raise RuntimeError(f"mokuro 執行失敗 (exit {ret})：{tail_msg[:260]}")
+                raise RuntimeError(f"mokuro 執行失敗 (exit {rets})：{tail_msg[:260]}")
 
-            ocr_json_dir = img_parent / "_ocr" / base_name
-            if not ocr_json_dir.is_dir() or not list(ocr_json_dir.glob("*.json")):
+            # Merge per-part JSON results back into one folder (names sort in page order).
+            ocr_json_dir = work_dir / "ocr_merged"
+            ocr_json_dir.mkdir(parents=True, exist_ok=True)
+            for parent, _count in parts:
+                part_json_dir = parent / "_ocr" / base_name
+                if part_json_dir.is_dir():
+                    for jf in part_json_dir.glob("*.json"):
+                        shutil.copy2(jf, ocr_json_dir / jf.name)
+            if not list(ocr_json_dir.glob("*.json")):
                 raise RuntimeError("mokuro 未產出任何 OCR JSON 結果檔。")
 
             # ---- Step 3/3: Embed invisible OCR text layer into `<name> - OCR.pdf` ----
@@ -597,6 +741,7 @@ class MangaOCRJobManager:
             shutil.rmtree(work_dir, ignore_errors=True)
 
     def _parse_mokuro_progress(self, job_id: str, line: str) -> None:
+        """Legacy single-process progress parser (kept for compatibility)."""
         with self._lock:
             job = self._jobs.get(job_id)
             if not job:

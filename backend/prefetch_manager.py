@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import itertools
 import logging
+import os
 import queue
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future
 from typing import Any
 
@@ -22,6 +24,18 @@ SINGLE_PASS_MAX_PAGES = 50
 SCAN_BATCH_SIZE = 35
 OCR_SINGLE_PASS_MAX_PAGES = 100
 OCR_SCAN_BATCH_SIZE = 90
+
+# Number of concurrent page-analysis worker threads (these mostly wait on the Gemini API,
+# so threads are the right tool; processes would not help). Override with the
+# MANGA_ANALYSIS_WORKERS environment variable. 1 = original single-worker behaviour.
+DEFAULT_ANALYSIS_WORKERS = 2
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
 
 
 def _is_fresh(cached: dict[str, Any] | None) -> bool:
@@ -103,10 +117,17 @@ class AnalysisCoordinator:
         )
         self._inflight: dict[tuple[str, int, str], Future[dict[str, Any]]] = {}
         self._stop_event = threading.Event()
-        self._worker = threading.Thread(
-            target=self._worker_loop, name="manga-prefetch-worker", daemon=True
-        )
-        self._worker.start()
+
+        # Several worker threads pull from the same priority queue, so multiple
+        # Gemini requests can be in flight at once.
+        self._n_workers = _env_int("MANGA_ANALYSIS_WORKERS", DEFAULT_ANALYSIS_WORKERS)
+        self._workers: list[threading.Thread] = []
+        for i in range(self._n_workers):
+            t = threading.Thread(
+                target=self._worker_loop, name=f"manga-prefetch-worker-{i}", daemon=True
+            )
+            t.start()
+            self._workers.append(t)
 
     def maybe_sync_sidecar(self, book_hash: str) -> None:
         if not self.settings.get_all().get("auto_sidecar_cache", True):
@@ -124,25 +145,30 @@ class AnalysisCoordinator:
             self._documents[doc.book_hash] = doc
 
     def get_document(self, book_hash: str) -> MangaDocument | None:
+        # Open + register inside the lock so that several worker threads asking for
+        # the same not-yet-open book can't each create their own MangaDocument
+        # (register_document would close the one another thread is still using).
         with self._lock:
             doc = self._documents.get(book_hash)
             if doc is not None:
                 return doc
-        book = self.db.get_book(book_hash)
-        if not book:
-            return None
-        try:
-            doc = MangaDocument(book["source_path"])
-            self.register_document(doc)
+            book = self.db.get_book(book_hash)
+            if not book:
+                return None
+            try:
+                doc = MangaDocument(book["source_path"])
+            except Exception:
+                return None
+            self._documents[book_hash] = doc
             return doc
-        except Exception:
-            return None
 
     def shutdown(self) -> None:
         self._stop_event.set()
         for ev in list(self._batch_cancel.values()):
             ev.set()
-        self._queue.put((999, next(self._counter), "", 0, "", False))
+        # One sentinel per worker so every blocked worker wakes up immediately.
+        for _ in self._workers:
+            self._queue.put((999, next(self._counter), "", 0, "", False))
         with self._lock:
             for doc in self._documents.values():
                 doc.close()
@@ -605,18 +631,44 @@ class AnalysisCoordinator:
         jlpt_level: str,
         cancel_ev: threading.Event,
     ) -> None:
+        """Pre-save pages using a sliding window of `self._n_workers` in-flight pages.
+
+        With one worker this behaves exactly like the original sequential version.
+        With more, up to N pages are analysed concurrently (their "nearby context" may
+        then fall back to Story Bible page summaries instead of the just-analysed
+        previous page's dialogue).
+        """
         done = 0
         total = len(target_pages)
+        window = max(1, self._n_workers)
+        pending: deque[tuple[int, Future[dict[str, Any]]]] = deque()
+
+        def _stopped() -> None:
+            with self._lock:
+                self._batch_states[book_hash].update(
+                    {
+                        "status": "stopped",
+                        "message": f"已暫停預存（已存妥 {done}/{total} 頁）",
+                    }
+                )
+
+        def _drain_one() -> None:
+            nonlocal done
+            _pno, fut = pending.popleft()
+            fut.result()
+            done += 1
+            with self._lock:
+                self._batch_states[book_hash].update(
+                    {
+                        "done_count": done,
+                        "message": f"已存妥 {done}/{total} 頁",
+                    }
+                )
+
         try:
             for pno in target_pages:
                 if cancel_ev.is_set() or self._stop_event.is_set():
-                    with self._lock:
-                        self._batch_states[book_hash].update(
-                            {
-                                "status": "stopped",
-                                "message": f"已暫停預存（已存妥 {done}/{total} 頁）",
-                            }
-                        )
+                    _stopped()
                     return
 
                 existing = self.db.get_preferred_page_analysis(book_hash, pno, jlpt_level)
@@ -642,15 +694,18 @@ class AnalysisCoordinator:
                 fut = self._enqueue_page(
                     book_hash, pno, jlpt_level, priority=5, force=False
                 )
-                fut.result()
-                done += 1
-                with self._lock:
-                    self._batch_states[book_hash].update(
-                        {
-                            "done_count": done,
-                            "message": f"已存妥 {done}/{total} 頁",
-                        }
-                    )
+                pending.append((pno, fut))
+                while len(pending) >= window:
+                    _drain_one()
+                    if cancel_ev.is_set() or self._stop_event.is_set():
+                        _stopped()
+                        return
+
+            while pending:
+                if cancel_ev.is_set() or self._stop_event.is_set():
+                    _stopped()
+                    return
+                _drain_one()
 
             self.maybe_sync_sidecar(book_hash)
             with self._lock:
