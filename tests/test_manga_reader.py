@@ -45,7 +45,7 @@ def _get_or_build_sample_pdf() -> Path:
     import pymupdf
     from PIL import ImageDraw
 
-    fallback = Path(tempfile.gettempdir()) / "manga_reader_test_fixture_ocr.pdf"
+    fallback = Path(tempfile.gettempdir()) / "manga_reader_test_fixture_ocr_v3.pdf"
     if fallback.is_file():
         return fallback
 
@@ -54,15 +54,15 @@ def _get_or_build_sample_pdf() -> Path:
         img = Image.new("RGB", (700, 1000), (210, 210, 210))
         draw = ImageDraw.Draw(img)
         bubbles = [
-            ((520, 60, 660, 260), "見た目チャラいんだし"),
-            ((480, 100, 510, 180), "ああ"),
-            ((510, 300, 620, 460), "高校ん時は"),
-            ((390, 280, 500, 470), "実家から通いだと"),
-            ((340, 550, 430, 660), "あれ"),
-            ((160, 180, 310, 400), "今日はさっさと"),
-            ((70, 60, 150, 230), "一人暮らし率"),
-            ((60, 500, 190, 740), "今日のお酒\nなんか美味しい"),
-            ((40, 320, 110, 460), "そこ狙うわ"),
+            ((485, 40, 675, 190), "見た目チャラいんだし"),
+            ((345, 155, 445, 275), "ああ"),
+            ((525, 265, 650, 405), "高校ん時は"),
+            ((375, 425, 495, 555), "実家から通いだと"),
+            ((340, 620, 450, 750), "あれ"),
+            ((175, 185, 315, 370), "今日はさっさと"),
+            ((55, 55, 160, 215), "一人暮らし率"),
+            ((60, 510, 215, 745), "今日のお酒\nなんか美味しい"),
+            ((40, 315, 135, 465), "そこ狙うわ"),
         ]
         for rect_px, _ in bubbles:
             draw.ellipse(rect_px, fill=(252, 252, 252), outline=(20, 20, 20), width=3)
@@ -82,12 +82,12 @@ def _get_or_build_sample_pdf() -> Path:
         img_pdf.close()
 
         for rect_px, txt in bubbles:
-            x0 = rect_px[0] * 0.5 + 10
-            y0 = rect_px[1] * 0.5 + 20
+            x0 = rect_px[0] * 0.5 + 6
+            y0 = rect_px[1] * 0.5 + 22
             page.insert_text(
                 (x0, y0),
                 f"{txt}" if pno == 1 else f"第{pno}頁{txt}",
-                fontsize=11,
+                fontsize=7.5,
                 fontname="japan",
                 render_mode=3,
             )
@@ -1106,3 +1106,236 @@ def test_normalize_ruby_segments_strips_okurigana_and_pure_kana() -> None:
         {"text": "合格", "reading": "ごうかく"},
         {"text": "ライン ギリギリ\nだし", "reading": ""},
     ]
+
+
+def test_local_model_settings_and_schema_helpers(tmp_path: Path) -> None:
+    from backend.config import normalize_openai_base_url
+    from backend.gemini_service import extract_json_object_text, inline_json_schema_refs
+
+    # 1) URL normalization handles bare host:port, missing http://, and pasted /chat/completions
+    assert normalize_openai_base_url("100.88.71.67:8080") == "http://100.88.71.67:8080/v1"
+    assert normalize_openai_base_url("http://127.0.0.1:11434/") == "http://127.0.0.1:11434/v1"
+    assert (
+        normalize_openai_base_url("http://100.88.71.67:8080/v1/chat/completions")
+        == "http://100.88.71.67:8080/v1"
+    )
+
+    # 2) SettingsManager works in local mode both WITH and WITHOUT an API key (Ollama vs llama-server)
+    sm = SettingsManager(tmp_path / "local_settings.json")
+    pub = sm.update(
+        {
+            "ai_provider": "local",
+            "local_api_base": "127.0.0.1:11434",
+            "local_model": "qwen2.5vl:7b",
+            "local_enable_thinking": False,
+        }
+    )
+    assert pub["ai_provider"] == "local"
+    assert pub["local_api_base"] == "http://127.0.0.1:11434/v1"
+    assert pub["has_api_key"] is True
+    assert pub["active_model"] == "qwen2.5vl:7b"
+    assert sm.is_ai_ready() is True
+    assert sm.get_ai_call_config() == {
+        "provider": "local",
+        "model": "qwen2.5vl:7b",
+        "api_key": "",
+        "api_base": "http://127.0.0.1:11434/v1",
+        "enable_thinking": False,
+    }
+
+    pub2 = sm.update({"local_api_key": "sk-local-secret-token-123456"})
+    assert pub2["has_local_api_key"] is True
+    assert "sk-loc" in pub2["local_api_key_masked"]
+    assert sm.get_ai_call_config()["api_key"] == "sk-local-secret-token-123456"
+
+    # 3) inline_json_schema_refs eliminates all $defs / $ref for llama.cpp GBNF & Ollama compatibility
+    inlined = inline_json_schema_refs(OcrPageAnalysis.model_json_schema())
+    dumped = str(inlined)
+    assert "$defs" not in inlined
+    assert "$ref" not in dumped
+
+    # 4) extract_json_object_text strips <think>...</think> and ```json fences cleanly
+    raw_llm = "<think>\n分析單字「見た目」與「チャラい」...\n</think>\n```json\n{\"page_note_zh\": \"測試\"}\n```"
+    assert extract_json_object_text(raw_llm) == '{"page_note_zh": "測試"}'
+
+
+def test_local_openai_compatible_end_to_end_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import shutil
+    import httpx
+
+    ocr_pdf = tmp_path / "local_ocr_manga.pdf"
+    shutil.copyfile(WORKSPACE_SAMPLE_PDF, ocr_pdf)
+
+    captured_requests: list[dict[str, Any]] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        auth = request.headers.get("Authorization", "")
+        if request.url.path == "/v1/models":
+            captured_requests.append({"path": "/v1/models", "auth": auth})
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "qwen4-35b-a3b",
+                            "status": {"value": "loaded"},
+                            "architecture": {"input_modalities": ["text", "image"]},
+                        },
+                        {"id": "qwen3.8-27b", "status": {"value": "unloaded"}},
+                    ]
+                },
+            )
+
+        if request.url.path == "/v1/chat/completions":
+            body = json.loads(request.content.decode("utf-8"))
+            captured_requests.append(
+                {
+                    "path": "/v1/chat/completions",
+                    "auth": auth,
+                    "model": body.get("model"),
+                    "response_format": body.get("response_format"),
+                    "chat_template_kwargs": body.get("chat_template_kwargs"),
+                    "messages": body.get("messages"),
+                }
+            )
+            schema_name = (
+                (body.get("response_format") or {}).get("json_schema", {}).get("name")
+            )
+            if schema_name == "StoryBible":
+                payload = {
+                    "title_guess": "飲み会マンガ",
+                    "synopsis_zh": "大學生聚會聊到獨居與喝酒的日常。",
+                    "characters": [
+                        {
+                            "name_ja": "翔太",
+                            "name_zh": "翔太",
+                            "appearance_hint": "輕浮男大生",
+                            "speech_style": "口語隨興",
+                            "relationships": "主角朋友",
+                        }
+                    ],
+                    "glossary": [],
+                    "page_summaries": [
+                        {"page_number": 1, "summary_zh": "討論外表輕浮與今天酒很好喝"}
+                    ],
+                }
+            else:
+                payload = {
+                    "page_note_zh": "聚會閒聊場景",
+                    "bubbles": [
+                        {
+                            "id": 1,
+                            "ocr_ids": [1],
+                            "speaker": "翔太",
+                            "japanese_raw": "見た目チャラいんだし",
+                            "ruby_segments": [
+                                {"text": "見た目", "reading": "みため"},
+                                {"text": "チャラいんだし", "reading": ""},
+                            ],
+                            "translation_zh": "畢竟外表看起來很輕浮嘛",
+                            "grammar_points": [
+                                {
+                                    "pattern": "〜んだし",
+                                    "reading": "",
+                                    "jlpt_level": "N3",
+                                    "explanation_zh": "列舉理由並帶有暗示語氣",
+                                    "spoken_note": "のだし 的口語約音",
+                                }
+                            ],
+                            "vocabulary": [
+                                {
+                                    "word": "チャラい",
+                                    "reading": "ちゃらい",
+                                    "part_of_speech": "い形容詞（俗語）",
+                                    "meaning_zh": "輕浮的、愛玩的",
+                                    "jlpt_level": "口語",
+                                    "note": "常見年輕人口語",
+                                }
+                            ],
+                        }
+                    ],
+                    "sfx_and_notes": [],
+                }
+            content_str = f"<think>內部推理略過</think>\n{json.dumps(payload, ensure_ascii=False)}"
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": content_str}}]},
+            )
+
+        return httpx.Response(404, json={"error": "not found"})
+
+    transport = httpx.MockTransport(mock_handler)
+    orig_client = httpx.Client
+
+    def patched_httpx_client(*args: Any, **kwargs: Any) -> httpx.Client:
+        kwargs["transport"] = transport
+        return orig_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", patched_httpx_client)
+
+    db = Database(tmp_path / "local_e2e.db")
+    settings = SettingsManager(tmp_path / "local_e2e_settings.json")
+    settings.update(
+        {
+            "ai_provider": "local",
+            "local_api_base": "http://100.88.71.67:8080/v1",
+            "local_api_key": "local-secret-key",
+            "local_model": "qwen4-35b-a3b",
+            "local_enable_thinking": False,
+            "prefetch_count": 0,
+            "auto_sidecar_cache": False,
+            "prefer_embedded_ocr": True,
+        }
+    )
+    real_service = GeminiService()
+    app = create_app(
+        db=db, settings=settings, gemini=real_service, crops_dir=tmp_path / "crops"
+    )
+    client = TestClient(app)
+
+    try:
+        # 1) Test /api/models probing local server
+        models_res = client.get("/api/models?provider=local").json()
+        assert models_res["live"] is True
+        assert models_res["provider"] == "local"
+        assert models_res["models"][0]["id"] == "qwen4-35b-a3b"
+        assert "支援視覺" in models_res["models"][0]["display_name"]
+        assert "已載入顯存" in models_res["models"][0]["display_name"]
+
+        # 2) Open OCR PDF -> runs Stage 1 Story Bible + Stage 2 vocabulary/grammar analysis on local server
+        opened = client.post("/api/books/open", json={"path": str(ocr_pdf)}).json()
+        bh = opened["book"]["book_hash"]
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            st = client.get(f"/api/books/{bh}/scan-status").json()
+            if st["status"] == "completed":
+                break
+            time.sleep(0.05)
+        assert st["status"] == "completed"
+        assert st["bible"]["characters"][0]["name_zh"] == "翔太"
+
+        p1 = client.get(f"/api/books/{bh}/page/1/analysis").json()
+        assert p1["model"] == "qwen4-35b-a3b"
+        b1 = p1["data"]["bubbles"][0]
+        assert b1["translation_zh"] == "畢竟外表看起來很輕浮嘛"
+        assert b1["vocabulary"][0]["word"] == "チャラい"
+        assert b1["vocabulary"][0]["meaning_zh"] == "輕浮的、愛玩的"
+        assert b1["ruby_segments"] == [
+            {"text": "見", "reading": "み"},
+            {"text": "た", "reading": ""},
+            {"text": "目", "reading": "め"},
+            {"text": "チャラいんだし", "reading": ""},
+        ]
+
+        chat_calls = [r for r in captured_requests if r["path"] == "/v1/chat/completions"]
+        assert len(chat_calls) == 2
+        assert all(c["auth"] == "Bearer local-secret-key" for c in chat_calls)
+        assert all(c["model"] == "qwen4-35b-a3b" for c in chat_calls)
+        assert all(c["chat_template_kwargs"] == {"enable_thinking": False} for c in chat_calls)
+    finally:
+        app.state.coordinator.shutdown()
+        db.close()

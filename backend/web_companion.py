@@ -437,8 +437,7 @@ class WebCompanionService:
                     "data": None,
                 }
 
-        api_key = self.settings.get_api_key()
-        if not api_key:
+        if not self.settings.is_ai_ready():
             return {
                 "unchanged": False,
                 "cached": False,
@@ -452,11 +451,22 @@ class WebCompanionService:
                 "data": None,
             }
 
-        model = cfg["model"]
+        ai_cfg = self.settings.get_ai_call_config()
+        api_key = ai_cfg["api_key"]
+        model = ai_cfg["model"]
+        provider_kwargs = (
+            {
+                "provider": ai_cfg["provider"],
+                "api_base": ai_cfg["api_base"],
+                "enable_thinking": ai_cfg["enable_thinking"],
+            }
+            if getattr(self.gemini, "supports_provider_kwargs", False)
+            else {}
+        )
         recent_caps = self.db.list_recent_web_captures(series_key, limit=4)
         rolling_ctx = build_rolling_web_context(recent_caps)
 
-        # 3. Prefer warm local Mokuro OCR -> 0 image tokens sent to Gemini!
+        # 3. Prefer warm local Mokuro OCR -> 0 image tokens sent to AI!
         ocr_units: list[dict[str, Any]] | None = None
         if cfg.get("prefer_embedded_ocr", True):
             if self._custom_ocr_extractor is not None:
@@ -477,9 +487,10 @@ class WebCompanionService:
                 api_key=api_key,
                 story_bible=None,
                 nearby_context=rolling_ctx,
+                **provider_kwargs,
             )
         else:
-            # Fallback to OpenCV Set-of-Mark + Gemini Vision if local Mokuro isn't available
+            # Fallback to OpenCV Set-of-Mark + Vision if local Mokuro isn't available
             buf = io.BytesIO()
             pil_img.save(buf, format="JPEG", quality=88)
             jpeg_bytes = buf.getvalue()
@@ -494,6 +505,7 @@ class WebCompanionService:
                 nearby_context=rolling_ctx,
                 candidate_boxes=cand_boxes,
                 annotated_image_bytes=annotated,
+                **provider_kwargs,
             )
 
         analysis_data["layout_version"] = LAYOUT_VERSION

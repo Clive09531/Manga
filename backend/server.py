@@ -12,7 +12,13 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend.config import CROPS_DIR, FRONTEND_DIR, SettingsManager, settings_manager
+from backend.config import (
+    CROPS_DIR,
+    FRONTEND_DIR,
+    SettingsManager,
+    normalize_openai_base_url,
+    settings_manager,
+)
 from backend.db import Database
 from backend.exporter import export_anki_csv, export_anki_zip, export_markdown
 from backend.gemini_service import GeminiService, GeminiServiceError
@@ -39,9 +45,15 @@ class OpenBookRequest(BaseModel):
 
 
 class SettingsUpdateRequest(BaseModel):
+    ai_provider: str | None = None
     api_key: str | None = None
     clear_api_key: bool = False
     model: str | None = None
+    local_api_base: str | None = None
+    local_api_key: str | None = None
+    clear_local_api_key: bool = False
+    local_model: str | None = None
+    local_enable_thinking: bool | None = None
     jlpt_level: str | None = None
     scroll_mode: str | None = None
     reading_direction: str | None = None
@@ -170,26 +182,80 @@ def create_app(
         return app_settings.update(patch)
 
     @app.get("/api/models")
-    def list_models() -> dict[str, Any]:
-        api_key = app_settings.get_api_key()
-        recommended = app_settings.get_public_settings()["recommended_models"]
+    def list_models(
+        provider: str | None = Query(default=None),
+        local_api_base: str | None = Query(default=None),
+        local_api_key: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        pub = app_settings.get_public_settings()
+        target_provider = (
+            provider
+            if provider in ("gemini", "local")
+            else app_settings.get_provider()
+        )
+        if target_provider == "local":
+            base = (
+                normalize_openai_base_url(local_api_base)
+                if local_api_base
+                else app_settings.get_local_api_base()
+            )
+            lkey = (
+                local_api_key.strip()
+                if local_api_key is not None and local_api_key.strip()
+                else app_settings.get_local_api_key()
+            )
+            rec_local = pub["recommended_local_models"]
+            try:
+                if getattr(app_gemini, "supports_provider_kwargs", False):
+                    live_models = app_gemini.list_available_models(
+                        lkey, provider="local", api_base=base
+                    )
+                else:
+                    live_models = app_gemini.list_available_models(lkey)
+                if live_models:
+                    return {
+                        "live": True,
+                        "provider": "local",
+                        "api_base": base,
+                        "models": live_models,
+                    }
+            except GeminiServiceError as exc:
+                return {
+                    "live": False,
+                    "provider": "local",
+                    "api_base": base,
+                    "error": str(exc),
+                    "models": [{"id": m, "display_name": m} for m in rec_local],
+                }
+            return {
+                "live": False,
+                "provider": "local",
+                "api_base": base,
+                "models": [{"id": m, "display_name": m} for m in rec_local],
+            }
+
+        api_key = app_settings.get_gemini_api_key()
+        recommended = pub["recommended_models"]
         if not api_key:
             return {
                 "live": False,
+                "provider": "gemini",
                 "models": [{"id": m, "display_name": m} for m in recommended],
             }
         try:
             live_models = app_gemini.list_available_models(api_key)
             if live_models:
-                return {"live": True, "models": live_models}
+                return {"live": True, "provider": "gemini", "models": live_models}
         except GeminiServiceError as exc:
             return {
                 "live": False,
+                "provider": "gemini",
                 "error": str(exc),
                 "models": [{"id": m, "display_name": m} for m in recommended],
             }
         return {
             "live": False,
+            "provider": "gemini",
             "models": [{"id": m, "display_name": m} for m in recommended],
         }
 

@@ -265,9 +265,19 @@ function hasDesktopBridge() {
 async function loadSettings() {
   state.settings = await apiFetch("/api/settings");
   applySettingsToUI();
-  if (state.settings?.has_api_key) {
+  if (state.settings?.ai_provider === "local") {
+    refreshLocalModels({ silent: true });
+  } else if (state.settings?.has_gemini_api_key) {
     refreshAvailableModels({ silent: true });
   }
+}
+
+function toggleProviderFieldsUI(provider) {
+  const isLocal = provider === "local";
+  $("#local-provider-fields")?.classList.toggle("hidden", !isLocal);
+  $("#gemini-provider-fields")?.classList.toggle("hidden", isLocal);
+  $("#btn-clear-key")?.classList.toggle("hidden", isLocal);
+  $("#btn-clear-local-key")?.classList.toggle("hidden", !isLocal);
 }
 
 async function refreshAvailableModels({ silent = false } = {}) {
@@ -278,7 +288,7 @@ async function refreshAvailableModels({ silent = false } = {}) {
     statusEl.style.color = "var(--text-secondary)";
   }
   try {
-    const res = await apiFetch("/api/models");
+    const res = await apiFetch("/api/models?provider=gemini");
     const models = res.models || [];
     const currentVal = state.settings?.model || select.value || "gemini-flash-latest";
     if (models.length > 0) {
@@ -315,6 +325,73 @@ async function refreshAvailableModels({ silent = false } = {}) {
   }
 }
 
+async function refreshLocalModels({ silent = false } = {}) {
+  const select = $("#setting-local-model-select");
+  const input = $("#setting-local-model");
+  const statusEl = $("#local-model-list-status");
+  if (!select || !input || !statusEl) return;
+
+  const typedBase = ($("#setting-local-base")?.value || "").trim();
+  const typedKey = ($("#setting-local-key")?.value || "").trim();
+  if (!silent) {
+    statusEl.textContent = "正在連線查詢本地／遠端伺服器的可用模型…";
+    statusEl.style.color = "var(--text-secondary)";
+  }
+  try {
+    const params = new URLSearchParams({ provider: "local" });
+    if (typedBase) params.set("local_api_base", typedBase);
+    if (typedKey) params.set("local_api_key", typedKey);
+    const res = await apiFetch(`/api/models?${params.toString()}`);
+    const models = res.models || [];
+    const currentVal =
+      input.value.trim() || state.settings?.local_model || select.value || "qwen4-35b-a3b";
+
+    if (res.api_base && $("#setting-local-base")) {
+      $("#setting-local-base").value = res.api_base;
+    }
+
+    if (models.length > 0) {
+      const hasCurrent = models.some((m) => m.id === currentVal);
+      const options = [];
+      if (!hasCurrent && currentVal) {
+        options.push(
+          `<option value="${escapeHtml(currentVal)}">${escapeHtml(currentVal)}（自訂／目前設定）</option>`
+        );
+      }
+      for (const m of models) {
+        const label = m.display_name || m.id;
+        options.push(`<option value="${escapeHtml(m.id)}">${escapeHtml(label)}</option>`);
+      }
+      select.innerHTML = options.join("");
+      const chosen = hasCurrent ? currentVal : (res.live ? models[0].id : currentVal);
+      select.value = chosen;
+      if (!input.value.trim() || (res.live && !hasCurrent && !silent)) {
+        input.value = chosen;
+      }
+    }
+
+    if (res.live) {
+      statusEl.textContent = `✓ 連線成功（${res.api_base || ""}）：偵測到 ${models.length} 個可用本地模型`;
+      statusEl.style.color = "var(--green)";
+      if (!silent) {
+        showToast(`本地伺服器連線成功！共偵測到 ${models.length} 個模型`, "success");
+      }
+    } else if (res.error) {
+      statusEl.textContent = res.error;
+      statusEl.style.color = "var(--amber)";
+      if (!silent) showToast(res.error, "error");
+    } else {
+      statusEl.textContent = "";
+    }
+  } catch (err) {
+    if (!silent) {
+      statusEl.textContent = `連線測試失敗：${err.message}`;
+      statusEl.style.color = "var(--danger)";
+      showToast(`連線測試失敗：${err.message}`, "error");
+    }
+  }
+}
+
 function applySettingsToUI() {
   const s = state.settings;
   if (!s) return;
@@ -325,6 +402,12 @@ function applySettingsToUI() {
 
   $("#btn-toggle-markers").classList.toggle("active", Boolean(s.show_markers));
   $("#btn-toggle-furigana").classList.toggle("active", Boolean(s.show_furigana));
+
+  const provider = s.ai_provider || "gemini";
+  if ($("#setting-provider")) {
+    $("#setting-provider").value = provider;
+  }
+  toggleProviderFieldsUI(provider);
 
   $("#select-jlpt").value = s.jlpt_level || "N3";
   $("#setting-jlpt").value = s.jlpt_level || "N3";
@@ -337,6 +420,27 @@ function applySettingsToUI() {
     modelSel.prepend(opt);
   }
   modelSel.value = targetModel;
+
+  if ($("#setting-local-base")) {
+    $("#setting-local-base").value = s.local_api_base || "http://100.88.71.67:8080/v1";
+  }
+  const localModel = s.local_model || "qwen4-35b-a3b";
+  if ($("#setting-local-model")) {
+    $("#setting-local-model").value = localModel;
+  }
+  const localSel = $("#setting-local-model-select");
+  if (localSel) {
+    if (!Array.from(localSel.options).some((o) => o.value === localModel)) {
+      const opt = document.createElement("option");
+      opt.value = localModel;
+      opt.textContent = localModel;
+      localSel.prepend(opt);
+    }
+    localSel.value = localModel;
+  }
+  if ($("#setting-local-thinking")) {
+    $("#setting-local-thinking").value = String(Boolean(s.local_enable_thinking));
+  }
   $("#setting-prefetch").value = String(s.prefetch_count ?? 2);
   $("#setting-scroll-mode").value = s.scroll_mode || "vertical";
   $("#setting-direction").value = s.reading_direction || "rtl";
@@ -377,13 +481,25 @@ function applySettingsToUI() {
     s.reading_direction === "rtl" ? "右翻 ←下頁" : "左翻 →下頁";
 
   const keyStatus = $("#api-key-status");
-  if (s.has_api_key) {
+  if (s.has_gemini_api_key) {
     const src = s.api_key_source === "env" ? "環境變數 GEMINI_API_KEY" : "本機設定檔";
-    keyStatus.textContent = `已設定 API Key（${s.api_key_masked}，來源：${src}）`;
+    keyStatus.textContent = `已設定 Gemini API Key（${s.api_key_masked}，來源：${src}）`;
     keyStatus.style.color = "var(--green)";
   } else {
-    keyStatus.textContent = "尚未設定 Gemini API Key（仍可離線閱讀所有已存快取頁面）";
+    keyStatus.textContent = "尚未設定 Gemini API Key（也可於上方切換為本地／遠端自架模型）";
     keyStatus.style.color = "var(--amber)";
+  }
+
+  const localKeyStatus = $("#local-api-key-status");
+  if (localKeyStatus) {
+    if (s.has_local_api_key) {
+      const lsrc = s.local_api_key_source === "env" ? "環境變數 LOCAL_LLM_API_KEY" : "本機設定檔";
+      localKeyStatus.textContent = `已設定本地 API Key（${s.local_api_key_masked}，來源：${lsrc}）`;
+      localKeyStatus.style.color = "var(--green)";
+    } else {
+      localKeyStatus.textContent = "未設定 API Key（Ollama / LM Studio 免填；若連往設定了 --api-key 的 llama-server 請填入）";
+      localKeyStatus.style.color = "var(--text-muted)";
+    }
   }
 
   // Only show missing-key banner when no cached pages are available on the open book
@@ -1025,7 +1141,7 @@ async function activatePageAnalysis(clamped, { force = false } = {}) {
       state.analysis = null;
       $("#study-body").innerHTML = `
         <div class="empty-hint">
-          第 ${clamped} 頁尚無本機快取。請先於右上角「設定」填入 Gemini API Key 即可解析新頁面（已存妥的 ${state.cachedPages.size} 頁仍可直接滑動翻閱）。
+          第 ${clamped} 頁尚無本機快取。請先於右上角「設定」選擇本地／遠端自架模型或填入 Gemini API Key，即可解析新頁面（已存妥的 ${state.cachedPages.size} 頁仍可直接滑動翻閱）。
         </div>`;
       return;
     }
@@ -2131,7 +2247,27 @@ function bindEvents() {
   });
 
   // Settings form
+  $("#setting-provider")?.addEventListener("change", (e) => {
+    toggleProviderFieldsUI(e.target.value);
+  });
+
+  $$("[data-local-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = btn.dataset.localPreset;
+      if (preset && $("#setting-local-base")) {
+        $("#setting-local-base").value = preset;
+      }
+    });
+  });
+
+  $("#setting-local-model-select")?.addEventListener("change", (e) => {
+    if ($("#setting-local-model")) {
+      $("#setting-local-model").value = e.target.value;
+    }
+  });
+
   $("#btn-refresh-models").addEventListener("click", () => refreshAvailableModels({ silent: false }));
+  $("#btn-refresh-local-models")?.addEventListener("click", () => refreshLocalModels({ silent: false }));
 
   $("#btn-toggle-key-vis").addEventListener("click", () => {
     const inp = $("#setting-api-key");
@@ -2140,10 +2276,29 @@ function bindEvents() {
     $("#btn-toggle-key-vis").textContent = isPw ? "隱藏" : "顯示";
   });
 
+  $("#btn-toggle-local-key-vis")?.addEventListener("click", () => {
+    const inp = $("#setting-local-key");
+    if (!inp) return;
+    const isPw = inp.type === "password";
+    inp.type = isPw ? "text" : "password";
+    $("#btn-toggle-local-key-vis").textContent = isPw ? "隱藏" : "顯示";
+  });
+
   $("#btn-save-settings").addEventListener("click", async () => {
     const keyVal = $("#setting-api-key").value.trim();
+    const localKeyVal = ($("#setting-local-key")?.value || "").trim();
+    const localBaseVal = ($("#setting-local-base")?.value || "").trim();
+    const localModelVal =
+      ($("#setting-local-model")?.value || "").trim() ||
+      ($("#setting-local-model-select")?.value || "").trim() ||
+      "qwen4-35b-a3b";
+
     const patch = {
+      ai_provider: $("#setting-provider")?.value || "gemini",
       model: $("#setting-model").value,
+      local_api_base: localBaseVal || "http://100.88.71.67:8080/v1",
+      local_model: localModelVal,
+      local_enable_thinking: ($("#setting-local-thinking")?.value || "false") === "true",
       jlpt_level: $("#setting-jlpt").value,
       prefetch_count: Number($("#setting-prefetch").value),
       scroll_mode: $("#setting-scroll-mode").value,
@@ -2155,16 +2310,20 @@ function bindEvents() {
       auto_run_manga_ocr: $("#setting-auto-manga-ocr").value === "true",
     };
     if (keyVal) patch.api_key = keyVal;
+    if (localKeyVal) patch.local_api_key = localKeyVal;
 
     try {
       await patchSettings(patch);
       $("#setting-api-key").value = "";
+      if ($("#setting-local-key")) $("#setting-local-key").value = "";
       showToast("設定已儲存", "success");
-      if (state.settings.has_api_key) {
+      if (state.settings.ai_provider === "local") {
+        refreshLocalModels({ silent: true });
+      } else if (state.settings.has_gemini_api_key) {
         refreshAvailableModels({ silent: true });
       }
 
-      // If a book is open and was waiting for API key or previously failed scan, trigger scan & page analysis
+      // If a book is open and was waiting for AI config or previously failed scan, trigger scan & page analysis
       if (
         state.book &&
         state.settings.has_api_key &&
@@ -2186,7 +2345,12 @@ function bindEvents() {
 
   $("#btn-clear-key").addEventListener("click", async () => {
     await patchSettings({ api_key: "", clear_api_key: true });
-    showToast("已清除設定檔中的 API Key");
+    showToast("已清除設定檔中的 Gemini API Key");
+  });
+
+  $("#btn-clear-local-key")?.addEventListener("click", async () => {
+    await patchSettings({ local_api_key: "", clear_local_api_key: true });
+    showToast("已清除設定檔中的本地伺服器 API Key");
   });
 
   // Immediate live updates for preference dropdowns

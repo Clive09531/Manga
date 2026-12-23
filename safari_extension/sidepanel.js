@@ -485,7 +485,8 @@ async function checkBackendConnection() {
     $("#select-cache-only").value = String(spState.cacheOnly);
     $("#conn-dot").className = "dot ok";
     const ocrNote = s.manga_ocr_available ? " · 本機 Mokuro 省流就緒" : "";
-    $("#conn-text").textContent = `已連線至本機服務 (${s.model || "Gemini"}${ocrNote})`;
+    const engineTag = s.ai_provider === "local" ? `本地:${s.active_model || s.local_model}` : (s.active_model || s.model || "Gemini");
+    $("#conn-text").textContent = `已連線至本機服務 (${engineTag}${ocrNote})`;
     syncNotebookCount();
     return true;
   } catch {
@@ -585,7 +586,7 @@ async function captureAndAnalyze({ force = false, autoTriggered = false } = {}) 
 
     if (res.needs_api_key) {
       sendToPage({ type: "CLEAR_OVERLAY" });
-      $("#study-body").innerHTML = `<div class="empty-hint">請先在本機閱讀器「設定」填入 Gemini API Key。</div>`;
+      $("#study-body").innerHTML = `<div class="empty-hint">請先在本機閱讀器「設定」選擇本地模型或填入 Gemini API Key。</div>`;
       return;
     }
 

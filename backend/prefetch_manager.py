@@ -19,11 +19,16 @@ from backend.sidecar_cache import sync_book_to_sidecar
 
 logger = logging.getLogger(__name__)
 
-# Adaptive Story Bible scanning parameters
+# Adaptive Story Bible scanning parameters (Cloud Gemini 1M context vs Local 32K–64K context)
 SINGLE_PASS_MAX_PAGES = 50
 SCAN_BATCH_SIZE = 35
 OCR_SINGLE_PASS_MAX_PAGES = 100
 OCR_SCAN_BATCH_SIZE = 90
+
+LOCAL_SINGLE_PASS_MAX_PAGES = 10
+LOCAL_SCAN_BATCH_SIZE = 8
+LOCAL_OCR_SINGLE_PASS_MAX_PAGES = 30
+LOCAL_OCR_SCAN_BATCH_SIZE = 25
 
 # Number of concurrent page-analysis worker threads (these mostly wait on the Gemini API,
 # so threads are the right tool; processes would not help). Override with the
@@ -272,8 +277,7 @@ class AnalysisCoordinator:
                 self._scan_states[book_hash] = state
                 return dict(state)
 
-            api_key = self.settings.get_api_key()
-            if not api_key:
+            if not self.settings.is_ai_ready():
                 state = {
                     "book_hash": book_hash,
                     "status": "needs_key",
@@ -283,9 +287,9 @@ class AnalysisCoordinator:
                     "current_batch": 0,
                     "total_batches": 0,
                     "message": (
-                        "未設定 API Key（仍可直接閱讀所有已存快取頁面）。"
+                        "尚未完成 AI 設定（仍可直接閱讀所有已存快取頁面）。"
                         if self.db.list_cached_pages(book_hash)
-                        else "請先於右上角「設定」輸入 Gemini API Key，即可開始整話預掃描與即時解析。"
+                        else "請先於右上角「設定」選擇本地模型或輸入 Gemini API Key，即可開始整話預掃描與即時解析。"
                     ),
                     "error": "",
                     "bible": cached_bible["data"] if cached_bible else None,
@@ -294,8 +298,13 @@ class AnalysisCoordinator:
                 return dict(state)
 
             use_ocr = bool(doc.has_ocr_text and cfg.get("prefer_embedded_ocr", True))
+            is_local = self.settings.get_provider() == "local"
             batches = self._plan_scan_batches(
-                doc.page_count, start_page, already_scanned, use_ocr=use_ocr
+                doc.page_count,
+                start_page,
+                already_scanned,
+                use_ocr=use_ocr,
+                is_local=is_local,
             )
             if not batches:
                 state = self.get_scan_state(book_hash)
@@ -341,13 +350,24 @@ class AnalysisCoordinator:
         start_page: int,
         already_scanned: set[int] | None = None,
         use_ocr: bool = False,
+        is_local: bool = False,
     ) -> list[list[int]]:
         done = already_scanned or set()
         remaining = [p for p in range(1, page_count + 1) if p not in done]
         if not remaining:
             return []
-        single_max = OCR_SINGLE_PASS_MAX_PAGES if use_ocr else SINGLE_PASS_MAX_PAGES
-        batch_sz = OCR_SCAN_BATCH_SIZE if use_ocr else SCAN_BATCH_SIZE
+        if is_local:
+            single_max = (
+                LOCAL_OCR_SINGLE_PASS_MAX_PAGES
+                if use_ocr
+                else LOCAL_SINGLE_PASS_MAX_PAGES
+            )
+            batch_sz = LOCAL_OCR_SCAN_BATCH_SIZE if use_ocr else LOCAL_SCAN_BATCH_SIZE
+        else:
+            single_max = (
+                OCR_SINGLE_PASS_MAX_PAGES if use_ocr else SINGLE_PASS_MAX_PAGES
+            )
+            batch_sz = OCR_SCAN_BATCH_SIZE if use_ocr else SCAN_BATCH_SIZE
         if len(remaining) <= single_max and not done:
             return [remaining]
 
@@ -382,9 +402,18 @@ class AnalysisCoordinator:
                 current_bible = cached["data"]
                 scanned_pages = list(cached["scanned_pages"])
 
-        cfg = self.settings.get_all()
-        api_key = self.settings.get_api_key()
-        model = cfg["model"]
+        ai_cfg = self.settings.get_ai_call_config()
+        api_key = ai_cfg["api_key"]
+        model = ai_cfg["model"]
+        provider_kwargs = (
+            {
+                "provider": ai_cfg["provider"],
+                "api_base": ai_cfg["api_base"],
+                "enable_thinking": ai_cfg["enable_thinking"],
+            }
+            if getattr(self.gemini, "supports_provider_kwargs", False)
+            else {}
+        )
         mode_tag = "（OCR 純文字直讀）" if use_ocr else ""
 
         try:
@@ -407,6 +436,7 @@ class AnalysisCoordinator:
                         model=model,
                         api_key=api_key,
                         existing_bible=current_bible,
+                        **provider_kwargs,
                     )
                 else:
                     page_images: list[tuple[int, bytes]] = []
@@ -422,6 +452,7 @@ class AnalysisCoordinator:
                         model=model,
                         api_key=api_key,
                         existing_bible=current_bible,
+                        **provider_kwargs,
                     )
                 scanned_pages = sorted(set(scanned_pages) | set(page_list))
                 is_complete = len(scanned_pages) >= doc.page_count
@@ -506,7 +537,7 @@ class AnalysisCoordinator:
                     "model": "",
                     "data": None,
                 }
-            if not self.settings.get_api_key():
+            if not self.settings.is_ai_ready():
                 return {
                     "cached": False,
                     "needs_api_key": True,
@@ -535,7 +566,7 @@ class AnalysisCoordinator:
         if cfg.get("cache_only_mode"):
             return
         doc = self.get_document(book_hash)
-        if not doc or not self.settings.get_api_key():
+        if not doc or not self.settings.is_ai_ready():
             return
         prefetch_count = int(cfg.get("prefetch_count", 2))
         for offset in range(1, prefetch_count + 1):
@@ -576,8 +607,8 @@ class AnalysisCoordinator:
         doc = self.get_document(book_hash)
         if not doc:
             raise ValueError("找不到指定的漫畫檔案。")
-        if not self.settings.get_api_key():
-            raise ValueError("請先於「設定」輸入 Gemini API Key。")
+        if not self.settings.is_ai_ready():
+            raise ValueError("請先於「設定」設定本地模型連線或輸入 Gemini API Key。")
 
         s_page = max(1, min(doc.page_count, int(start_page)))
         e_page = max(s_page, min(doc.page_count, int(end_page or doc.page_count)))
@@ -789,8 +820,18 @@ class AnalysisCoordinator:
                     raise ValueError("漫畫檔案已關閉或不存在。")
 
                 cfg = self.settings.get_all()
-                api_key = self.settings.get_api_key()
-                model = cfg["model"]
+                ai_cfg = self.settings.get_ai_call_config()
+                api_key = ai_cfg["api_key"]
+                model = ai_cfg["model"]
+                provider_kwargs = (
+                    {
+                        "provider": ai_cfg["provider"],
+                        "api_base": ai_cfg["api_base"],
+                        "enable_thinking": ai_cfg["enable_thinking"],
+                    }
+                    if getattr(self.gemini, "supports_provider_kwargs", False)
+                    else {}
+                )
 
                 bible_record = self.db.get_story_bible(book_hash)
                 bible_data = bible_record["data"] if bible_record else None
@@ -810,6 +851,7 @@ class AnalysisCoordinator:
                         api_key=api_key,
                         story_bible=bible_data,
                         nearby_context=nearby_ctx,
+                        **provider_kwargs,
                     )
                 else:
                     img_bytes, _, _ = doc.render_page_jpeg(
@@ -834,6 +876,7 @@ class AnalysisCoordinator:
                         nearby_context=nearby_ctx,
                         candidate_boxes=candidate_boxes,
                         annotated_image_bytes=annotated,
+                        **provider_kwargs,
                     )
                 analysis_data["layout_version"] = LAYOUT_VERSION
                 self.db.save_page_analysis(

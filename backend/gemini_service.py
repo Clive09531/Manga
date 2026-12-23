@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import copy
 import json
 import logging
 import re
@@ -7,7 +9,9 @@ from typing import Any
 
 from google import genai
 from google.genai import types
+import httpx
 
+from backend.config import normalize_openai_base_url
 from backend.schemas import (
     CharacterEntry,
     GlossaryEntry,
@@ -22,11 +26,13 @@ logger = logging.getLogger(__name__)
 
 
 class GeminiServiceError(RuntimeError):
-    """User-facing error raised by Gemini API operations."""
+    """User-facing error raised by AI (Gemini or Local OpenAI-compatible) operations."""
 
 
 # Bump when bubble geometry logic changes so stale cached layouts get re-analyzed
 LAYOUT_VERSION = 2
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 
 
 JLPT_GUIDANCE: dict[str, str] = {
@@ -61,10 +67,96 @@ def _friendly_error(exc: Exception) -> GeminiServiceError:
     if "429" in lower or "resource_exhausted" in lower or "quota" in lower or "rate" in lower:
         return GeminiServiceError("已達 Gemini API 速率或配額上限（429），請稍候片刻再重試，或改選 gemini-3.5-flash-lite。")
     if "404" in lower or "not found" in lower or "no longer available" in lower:
-        return GeminiServiceError(f"目前選用的 Gemini 模型已停用或不支援此 API Key，請到右上角「設定」點擊「偵測可用模型」改選可用版本（建議 gemini-flash-latest）。（原始訊息：{msg[:160]}）")
+        return GeminiServiceError(
+            f"目前選用的 Gemini 模型已停用或不支援此 API Key，請到右上角「設定」點擊「偵測可用模型」改選可用版本（建議 gemini-flash-latest）。（原始訊息：{msg[:160]}）"
+        )
     if "connect" in lower or "timeout" in lower or "dns" in lower or "network" in lower:
         return GeminiServiceError("無法連線至 Gemini API，請檢查網路連線後重試。")
     return GeminiServiceError(f"Gemini 解析失敗：{msg[:240]}")
+
+
+def _friendly_local_error(exc: Exception, api_base: str, model: str) -> GeminiServiceError:
+    if isinstance(exc, GeminiServiceError):
+        return exc
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        body = (exc.response.text or "")[:240]
+        lower_body = body.lower()
+        if code in (401, 403):
+            return GeminiServiceError(
+                f"本地模型伺服器 ({api_base}) 需要驗證金鑰（HTTP {code}），請到「設定」填入正確的本地模型 API Key。"
+            )
+        if code == 404:
+            return GeminiServiceError(
+                f"本地模型伺服器找不到模型「{model}」或路徑不正確（HTTP 404，端點：{api_base}），請點「偵測可用模型」確認名稱。"
+            )
+        if "mmproj" in lower_body or ("image" in lower_body and code in (400, 422, 500)):
+            return GeminiServiceError(
+                f"目前選用的本地模型「{model}」可能未掛載視覺編碼器（mmproj），無法直接做圖片辨識；建議先以 MangaOCR 轉為內嵌文字 PDF，或改選支援視覺的模型。（詳細：{body}）"
+            )
+        return GeminiServiceError(f"本地模型伺服器回傳錯誤（HTTP {code}）：{body}")
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return GeminiServiceError(
+            f"無法連線至本地模型伺服器 ({api_base})，請確認伺服器已啟動（若從外網連線請確認 Tailscale 已開啟）。"
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        return GeminiServiceError(
+            f"本地模型 ({model}) 回應逾時，可能正在載入大型權重至顯存或開啟了深度思考模式，請稍候重試。"
+        )
+    return GeminiServiceError(f"本地模型解析失敗：{str(exc)[:240]}")
+
+
+def inline_json_schema_refs(schema: dict[str, Any]) -> dict[str, Any]:
+    """Dereference Pydantic `$defs` / `$ref` inline so all local GBNF engines (llama.cpp, Ollama, LM Studio, MLX) accept the schema."""
+    defs = copy.deepcopy(schema.get("$defs") or {})
+
+    def _resolve(node: Any) -> Any:
+        if isinstance(node, dict):
+            if "$ref" in node and isinstance(node["$ref"], str):
+                ref_name = node["$ref"].rsplit("/", 1)[-1]
+                if ref_name in defs:
+                    merged = copy.deepcopy(defs[ref_name])
+                    for k, v in node.items():
+                        if k != "$ref":
+                            merged[k] = v
+                    return _resolve(merged)
+            return {
+                k: _resolve(v)
+                for k, v in node.items()
+                if k != "$defs"
+            }
+        if isinstance(node, list):
+            return [_resolve(item) for item in node]
+        return node
+
+    return _resolve(copy.deepcopy(schema))
+
+
+def extract_json_object_text(raw_text: str) -> str:
+    """Strip `<think>...</think>` blocks and markdown code fences, returning the clean JSON payload."""
+    cleaned = _THINK_BLOCK_RE.sub("", raw_text or "").strip()
+    if "<think>" in cleaned.lower():
+        # Guard against truncated unclosed <think> if max_tokens cut off early
+        idx = cleaned.lower().find("</think>")
+        if idx >= 0:
+            cleaned = cleaned[idx + len("</think>") :].strip()
+
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+
+    if cleaned.startswith("{") and cleaned.endswith("}"):
+        return cleaned
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return cleaned[start : end + 1]
+    return cleaned
 
 
 def _box_area(box: list[int]) -> int:
@@ -165,7 +257,7 @@ def _split_single_ruby_segment(text: str, reading: str) -> list[dict[str, str]]:
 
     kanji_run_count = sum(1 for is_k, _ in tokens if is_k)
 
-    # 1. Always peel leading non-kanji token out of <ruby> (whether or not Gemini included it in reading)
+    # 1. Always peel leading non-kanji token out of <ruby> (whether or not model included it in reading)
     if tokens and not tokens[0][0]:
         lead_tok = tokens.pop(0)[1]
         prefix_segments.append({"text": lead_tok, "reading": ""})
@@ -174,7 +266,7 @@ def _split_single_ruby_segment(text: str, reading: str) -> list[dict[str, str]]:
         if strip_n > 0:
             norm_reading = norm_reading[strip_n:]
 
-    # 2. Always peel trailing non-kanji token out of <ruby> (whether or not Gemini included it in reading)
+    # 2. Always peel trailing non-kanji token out of <ruby> (whether or not model included it in reading)
     if tokens and not tokens[-1][0]:
         trail_tok = tokens.pop(-1)[1]
         suffix_segments.append({"text": trail_tok, "reading": ""})
@@ -217,7 +309,7 @@ def _split_single_ruby_segment(text: str, reading: str) -> list[dict[str, str]]:
                 mid_out.append({"text": tok, "reading": ""})
         return prefix_segments + mid_out + suffix_segments
 
-    # 5. Fallback if Gemini omitted internal kana between multiple kanji runs:
+    # 5. Fallback if model omitted internal kana between multiple kanji runs:
     # Proportionally partition norm_reading across kanji runs so non-kanji NEVER enters <ruby>
     kanji_tokens = [tok for is_k, tok in tokens if is_k]
     total_k_chars = max(1, sum(len(t) for t in kanji_tokens))
@@ -264,12 +356,7 @@ def normalize_ruby_segments(
 def apply_region_assignment(
     bubbles: list[dict[str, Any]], candidate_boxes: list[list[int]]
 ) -> None:
-    """Replace model-estimated boxes with locally detected, pixel-accurate bubble regions.
-
-    1. Use the Set-of-Mark `region_id` chosen by Gemini when valid (1-based label).
-    2. Otherwise snap to an unused candidate that overlaps the model box well.
-    3. Otherwise keep the model's estimate (flagged as approximate for the UI).
-    """
+    """Replace model-estimated boxes with locally detected, pixel-accurate bubble regions."""
     used: set[int] = set()
     for bubble in bubbles:
         rid = bubble.get("region_id", -1)
@@ -320,7 +407,6 @@ def merge_story_bibles(existing: dict[str, Any] | None, incoming: StoryBible) ->
         )
         return data
 
-    # Merge characters keyed by name_ja (falling back to name_zh)
     char_map: dict[str, dict[str, Any]] = {}
     for c in existing.get("characters", []):
         key = (c.get("name_ja") or c.get("name_zh") or "").strip()
@@ -332,7 +418,6 @@ def merge_story_bibles(existing: dict[str, Any] | None, incoming: StoryBible) ->
         if not key:
             continue
         if key in char_map:
-            # Keep established name_zh for consistency, enrich hints if new info is richer
             prev = char_map[key]
             if not prev.get("name_zh") and cd.get("name_zh"):
                 prev["name_zh"] = cd["name_zh"]
@@ -342,7 +427,6 @@ def merge_story_bibles(existing: dict[str, Any] | None, incoming: StoryBible) ->
         else:
             char_map[key] = cd
 
-    # Merge glossary keyed by term_ja
     gloss_map: dict[str, dict[str, Any]] = {}
     for g in existing.get("glossary", []):
         key = (g.get("term_ja") or "").strip()
@@ -354,7 +438,6 @@ def merge_story_bibles(existing: dict[str, Any] | None, incoming: StoryBible) ->
         if key and key not in gloss_map:
             gloss_map[key] = gd
 
-    # Merge page summaries keyed by page_number
     summary_map: dict[int, dict[str, Any]] = {}
     for ps in existing.get("page_summaries", []):
         pno = int(ps.get("page_number", 0))
@@ -377,15 +460,179 @@ def merge_story_bibles(existing: dict[str, Any] | None, incoming: StoryBible) ->
 
 
 class GeminiService:
-    """Two-stage context-aware Japanese manga analyzer powered by Gemini API."""
+    """Two-stage context-aware Japanese manga analyzer supporting both Gemini API and Local OpenAI-compatible LLMs."""
+
+    supports_provider_kwargs: bool = True
 
     def _create_client(self, api_key: str) -> genai.Client:
         if not api_key or not api_key.strip():
             raise GeminiServiceError("尚未設定 Gemini API Key，請先點擊右上角「設定」輸入 API Key。")
         return genai.Client(api_key=api_key.strip())
 
-    def list_available_models(self, api_key: str) -> list[dict[str, str]]:
-        """Query Gemini API for models currently available to this API key."""
+    @staticmethod
+    def _local_headers(api_key: str) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if api_key and api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
+        return headers
+
+    def _list_local_models(self, api_base: str, api_key: str) -> list[dict[str, str]]:
+        base = normalize_openai_base_url(api_base)
+        if not base:
+            raise GeminiServiceError("請先輸入本地模型伺服器的 API 位址（例如 http://100.88.71.67:8080/v1）。")
+        try:
+            with httpx.Client(timeout=12.0) as client:
+                resp = client.get(f"{base}/models", headers=self._local_headers(api_key))
+                resp.raise_for_status()
+                payload = resp.json()
+            items = payload.get("data") if isinstance(payload, dict) else payload
+            models: list[dict[str, str]] = []
+            seen: set[str] = set()
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or item.get("name") or "").strip()
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                status_val = ((item.get("status") or {}).get("value") or "") if isinstance(item.get("status"), dict) else ""
+                modalities = ((item.get("architecture") or {}).get("input_modalities") or []) if isinstance(item.get("architecture"), dict) else []
+                tags: list[str] = []
+                if "image" in modalities:
+                    tags.append("支援視覺")
+                if status_val == "loaded":
+                    tags.append("已載入顯存")
+                display = f"{mid}（{' · '.join(tags)}）" if tags else mid
+                models.append({"id": mid, "display_name": display})
+            return models
+        except Exception as exc:
+            logger.exception("Listing local OpenAI-compatible models failed")
+            raise _friendly_local_error(exc, base, "") from exc
+
+    def _generate_local_structured(
+        self,
+        *,
+        api_base: str,
+        api_key: str,
+        model: str,
+        prompt_text: str,
+        schema_cls: type[StoryBible] | type[PageAnalysis] | type[OcrPageAnalysis],
+        images: list[tuple[str, bytes]] | None = None,
+        enable_thinking: bool = False,
+    ) -> Any:
+        """Call an OpenAI-compatible `/v1/chat/completions` server and parse into `schema_cls`."""
+        base = normalize_openai_base_url(api_base)
+        if not base:
+            raise GeminiServiceError("尚未設定本地模型 API 位址，請前往「設定」輸入。")
+
+        inlined_schema = inline_json_schema_refs(schema_cls.model_json_schema())
+        sys_instruction = (
+            "你是一位精準的日文漫畫翻譯與 JLPT 文法單字解析引擎。"
+            "請嚴格依照指定的 JSON Schema 欄位名稱與型別輸出單一合法 JSON 物件，不要輸出任何額外解說或 Markdown 標記。\n"
+            f"JSON Schema 結構定義：\n{json.dumps(inlined_schema, ensure_ascii=False)}"
+        )
+
+        if images:
+            user_content: Any = [{"type": "text", "text": prompt_text}]
+            for label, img_bytes in images:
+                if label:
+                    user_content.append({"type": "text", "text": label})
+                b64 = base64.b64encode(img_bytes).decode("ascii")
+                user_content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                    }
+                )
+        else:
+            user_content = prompt_text
+
+        base_payload: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": sys_instruction},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.2,
+            "max_tokens": 8192 if enable_thinking else 4096,
+            "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
+        }
+        if not enable_thinking:
+            base_payload["reasoning_effort"] = "none"
+
+        response_formats: list[dict[str, Any] | None] = [
+            {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_cls.__name__,
+                    "strict": True,
+                    "schema": inlined_schema,
+                },
+            },
+            {"type": "json_object"},
+            None,
+        ]
+
+        last_exc: Exception | None = None
+        try:
+            with httpx.Client(timeout=300.0) as client:
+                for rf in response_formats:
+                    payload = dict(base_payload)
+                    if rf is not None:
+                        payload["response_format"] = rf
+                    resp = client.post(
+                        f"{base}/chat/completions",
+                        headers=self._local_headers(api_key),
+                        json=payload,
+                    )
+                    # Fallback gracefully if an older local server rejects `json_schema` / `reasoning_effort` with 400/422
+                    if resp.status_code in (400, 422) and rf is not None:
+                        lower_err = resp.text.lower()
+                        if any(k in lower_err for k in ("response_format", "json_schema", "schema", "grammar", "reasoning_effort")):
+                            base_payload.pop("reasoning_effort", None)
+                            continue
+                    resp.raise_for_status()
+                    body = resp.json()
+                    choices = body.get("choices") or []
+                    if not choices:
+                        raise GeminiServiceError("本地模型未回傳任何 choices 結果。")
+                    msg = choices[0].get("message") or {}
+                    raw_content = msg.get("content")
+                    if isinstance(raw_content, list):
+                        raw_text = "".join(
+                            str(part.get("text") or "")
+                            for part in raw_content
+                            if isinstance(part, dict)
+                        )
+                    else:
+                        raw_text = str(raw_content or "")
+
+                    json_str = extract_json_object_text(raw_text)
+                    if not json_str:
+                        raise GeminiServiceError("本地模型回傳空白內容，請點擊重算再試一次。")
+                    return schema_cls.model_validate_json(json_str)
+        except GeminiServiceError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            logger.exception("Local LLM structured generation failed")
+            raise _friendly_local_error(exc, base, model) from exc
+
+        raise _friendly_local_error(
+            last_exc or RuntimeError("未知錯誤"), base, model
+        )
+
+    def list_available_models(
+        self,
+        api_key: str,
+        *,
+        provider: str = "gemini",
+        api_base: str = "",
+    ) -> list[dict[str, str]]:
+        """Query either Local OpenAI-compatible `/v1/models` or Gemini API for available models."""
+        if provider == "local":
+            return self._list_local_models(api_base=api_base, api_key=api_key)
+
         client = self._create_client(api_key)
         try:
             models: list[dict[str, str]] = []
@@ -398,7 +645,6 @@ class GeminiService:
                 lower = model_id.lower()
                 if not lower.startswith("gemini"):
                     continue
-                # Exclude non-chat / image-generation specialized models
                 if any(
                     skip in lower
                     for skip in (
@@ -424,7 +670,6 @@ class GeminiService:
                 display = (getattr(m, "display_name", "") or model_id).strip()
                 models.append({"id": model_id, "display_name": display})
 
-            # Prioritize flash-latest and newest generation models at top
             def _sort_key(item: dict[str, str]) -> tuple[int, str]:
                 mid = item["id"].lower()
                 if mid == "gemini-flash-latest":
@@ -458,9 +703,12 @@ class GeminiService:
         model: str,
         api_key: str,
         existing_bible: dict[str, Any] | None = None,
+        *,
+        provider: str = "gemini",
+        api_base: str = "",
+        enable_thinking: bool = False,
     ) -> dict[str, Any]:
         """Stage 1: Scan a batch of low-res manga pages to build/update the Story Bible."""
-        client = self._create_client(api_key)
         page_numbers = [p for p, _ in page_images]
 
         existing_context = ""
@@ -488,6 +736,20 @@ class GeminiService:
             f"{existing_context}"
         )
 
+        if provider == "local":
+            labeled_imgs = [(f"--- 第 {pno} 頁 ---", b) for pno, b in page_images]
+            parsed = self._generate_local_structured(
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+                prompt_text=prompt_text,
+                schema_cls=StoryBible,
+                images=labeled_imgs,
+                enable_thinking=enable_thinking,
+            )
+            return merge_story_bibles(existing_bible, parsed)
+
+        client = self._create_client(api_key)
         contents: list[Any] = [prompt_text]
         for page_no, img_bytes in page_images:
             contents.append(f"--- 第 {page_no} 頁 ---")
@@ -518,9 +780,12 @@ class GeminiService:
         model: str,
         api_key: str,
         existing_bible: dict[str, Any] | None = None,
+        *,
+        provider: str = "gemini",
+        api_base: str = "",
+        enable_thinking: bool = False,
     ) -> dict[str, Any]:
         """Stage 1 (OCR Text Mode): Build/update Story Bible from embedded OCR text with ZERO image tokens."""
-        client = self._create_client(api_key)
         page_numbers = [p for p, _ in page_texts]
 
         existing_context = ""
@@ -554,6 +819,19 @@ class GeminiService:
             + "\n\n".join(transcript_lines)
         )
 
+        if provider == "local":
+            parsed = self._generate_local_structured(
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+                prompt_text=prompt_text,
+                schema_cls=StoryBible,
+                images=None,
+                enable_thinking=enable_thinking,
+            )
+            return merge_story_bibles(existing_bible, parsed)
+
+        client = self._create_client(api_key)
         try:
             response = client.models.generate_content(
                 model=model,
@@ -583,9 +861,12 @@ class GeminiService:
         nearby_context: str = "",
         candidate_boxes: list[list[int]] | None = None,
         annotated_image_bytes: bytes | None = None,
+        *,
+        provider: str = "gemini",
+        api_base: str = "",
+        enable_thinking: bool = False,
     ) -> dict[str, Any]:
         """Stage 2: Deep page-level manga OCR, context-aware zh-TW translation, grammar & bounding boxes."""
-        client = self._create_client(api_key)
         guidance = JLPT_GUIDANCE.get(jlpt_level, JLPT_GUIDANCE["N3"])
         use_regions = bool(candidate_boxes) and annotated_image_bytes is not None
 
@@ -624,18 +905,40 @@ class GeminiService:
             "3. 完整日文與振假名 ruby_segments：精準辨識直書日文、手寫台詞與既有振假名。ruby_segments 必須完整涵蓋 japanese_raw（串接所有 segment.text 等於原文），且必須將「漢字本體」與「送假名／助詞／平片假名／標點」拆成不同 segment（例如「言った」拆為 [{\"text\":\"言\",\"reading\":\"い\"},{\"text\":\"った\",\"reading\":\"\"}]），絕不可把假名包進有 reading 的 segment。\n"
             "4. 上下文精準翻譯：結合畫面表情、動作、Story Bible 與前後頁對話，正確補完日文省略的主詞／受詞，並維持角色口吻與稱謂一致。\n"
             f"5. 學習程度適配（目標：{jlpt_level}）：{guidance}\n"
-            "6. 文法與單字：針對每個氣泡整理 grammar_points（含口語縮約原形 spoken_note）與 vocabulary（一律提供辭書形原形 word、平假名 reading、詞性與符合本句語境的中文釋義）。若該氣泡只是極短的感嘆詞（如「っ！」「えっ」），grammar_points 與 vocabulary 可為空陣列。\n"
+            "6. 文法與單字：針對每個氣泡整理 grammar_points（含口語縮約原形 spoken_note）與 vocabulary（一律提供辭書形原形 word、平假名 reading、詞性 part_of_speech、符合本句語境的中文釋義 meaning_zh、jlpt_level 與補充 note）。若該氣泡只是極短的感嘆詞（如「っ！」「えっ」），grammar_points 與 vocabulary 可為空陣列。\n"
             "7. 擬聲詞與背景小字：將畫面上的擬聲詞／擬態詞（如 ドキッ、ゴゴゴ）及框外手寫小字整理至 sfx_and_notes，不要混入主要對話 bubbles 中。\n"
             "8. 若本頁為純跨頁插畫或完全沒有台詞，bubbles 可回傳空陣列，並在 page_note_zh 說明該頁畫面情境。"
             f"{region_rule}{bible_section}{nearby_section}"
         )
 
+        if provider == "local":
+            imgs: list[tuple[str, bytes]] = [
+                ("【第一張：乾淨原圖（用於辨識文字）】", image_bytes)
+            ]
+            if use_regions and annotated_image_bytes is not None:
+                imgs.append(
+                    ("【第二張：候選對話框標註圖（用於填寫 region_id）】", annotated_image_bytes)
+                )
+            parsed = self._generate_local_structured(
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+                prompt_text=prompt_text,
+                schema_cls=PageAnalysis,
+                images=imgs,
+                enable_thinking=enable_thinking,
+            )
+            return self._sanitize_page_analysis(
+                parsed, candidate_boxes if use_regions else None
+            )
+
+        client = self._create_client(api_key)
         contents: list[Any] = [
             prompt_text,
             "【第一張：乾淨原圖（用於辨識文字）】",
             types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
         ]
-        if use_regions:
+        if use_regions and annotated_image_bytes is not None:
             contents.extend(
                 [
                     "【第二張：候選對話框標註圖（用於填寫 region_id）】",
@@ -672,17 +975,9 @@ class GeminiService:
                 return parsed
             return schema_cls.model_validate(parsed)
 
-        raw_text = (getattr(response, "text", None) or "").strip()
+        raw_text = extract_json_object_text(getattr(response, "text", None) or "")
         if not raw_text:
             raise GeminiServiceError("Gemini 回傳空白內容（可能觸發安全過濾或暫時性錯誤），請點擊重新解析再試一次。")
-        # Strip accidental markdown code fences if present
-        if raw_text.startswith("```"):
-            lines = raw_text.splitlines()
-            if lines and lines[0].startswith("```"):
-                lines = lines[1:]
-            if lines and lines[-1].strip() == "```":
-                lines = lines[:-1]
-            raw_text = "\n".join(lines).strip()
         return schema_cls.model_validate_json(raw_text)
 
     @staticmethod
@@ -717,6 +1012,10 @@ class GeminiService:
         api_key: str,
         story_bible: dict[str, Any] | None = None,
         nearby_context: str = "",
+        *,
+        provider: str = "gemini",
+        api_base: str = "",
+        enable_thinking: bool = False,
     ) -> dict[str, Any]:
         """Stage 2 (OCR Text Mode): Translate & explain pre-extracted OCR text with ZERO image tokens."""
         if not ocr_units:
@@ -728,7 +1027,6 @@ class GeminiService:
                 "layout_version": LAYOUT_VERSION,
             }
 
-        client = self._create_client(api_key)
         guidance = JLPT_GUIDANCE.get(jlpt_level, JLPT_GUIDANCE["N3"])
 
         bible_section = ""
@@ -765,12 +1063,25 @@ class GeminiService:
             "3. 振假名 ruby_segments：為 japanese_raw 標注漢字讀音。串接所有 segment.text 必須等於 japanese_raw，且必須將「漢字本體」與「送假名／助詞／平片假名／標點」拆成不同 segment（例如「言った」拆為 [{\"text\":\"言\",\"reading\":\"い\"},{\"text\":\"った\",\"reading\":\"\"}]），純假名、送假名、數字與標點的 reading 一律填空字串 \"\"。\n"
             "4. 上下文精準翻譯：結合 Story Bible、說話語氣與前後頁對話推斷 speaker，正確補完日文省略的主詞／受詞。\n"
             f"5. 學習程度適配（目標：{jlpt_level}）：{guidance}\n"
-            "6. 文法與單字：整理 grammar_points（含口語縮約原形 spoken_note）與 vocabulary（辭書形 word、平假名 reading、詞性與符合本句語境的釋義）。極短感嘆詞可留空陣列。"
+            "6. 文法與單字：整理 grammar_points（含 pattern、reading、jlpt_level、explanation_zh、口語縮約原形 spoken_note）與 vocabulary（辭書形 word、平假名 reading、詞性 part_of_speech、符合本句語境的釋義 meaning_zh、jlpt_level 與補充 note）。極短感嘆詞可留空陣列。"
             f"{bible_section}{nearby_section}\n\n"
             "【本頁已擷取之 OCR 文字清單】：\n"
             + json.dumps(ocr_payload, ensure_ascii=False, indent=2)
         )
 
+        if provider == "local":
+            parsed = self._generate_local_structured(
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+                prompt_text=prompt_text,
+                schema_cls=OcrPageAnalysis,
+                images=None,
+                enable_thinking=enable_thinking,
+            )
+            return self._assemble_ocr_page_analysis(parsed, ocr_units)
+
+        client = self._create_client(api_key)
         try:
             response = client.models.generate_content(
                 model=model,
@@ -816,7 +1127,6 @@ class GeminiService:
             oids = [int(x) for x in (bd.pop("ocr_ids", None) or []) if int(x) in unit_map]
             box = _clamp_box(_union_boxes(oids))
             if not box and bd.get("japanese_raw"):
-                # Fallback text-match if model hallucinated an out-of-range ocr_id
                 raw_compact = "".join(bd["japanese_raw"].split())
                 for u in ocr_units:
                     u_compact = "".join(u["text"].split())

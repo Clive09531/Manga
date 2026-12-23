@@ -132,8 +132,8 @@
           <!-- API Key Missing Banner -->
           <div id="banner-needs-key" class="alert-banner warning hidden">
             <div>
-              <strong>尚未設定 Gemini API Key</strong>
-              <p>請前往「設定」輸入你的 Google AI Studio API Key，即可啟動整話上下文掃描與即時文法解說。</p>
+              <strong>尚未完成 AI 引擎設定</strong>
+              <p>請前往「設定」切換為「本地 / 遠端自架模型」（如 Tailscale 遠端 Qwen、Ollama、LM Studio）或輸入 Gemini API Key，即可啟動整話上下文掃描與即時單字文法解說。</p>
             </div>
             <button id="btn-goto-settings" class="btn btn-primary btn-sm">前往設定</button>
           </div>
@@ -224,38 +224,102 @@
             <h2>引擎與閱讀設定</h2>
 
             <div class="setting-card">
-              <h3>Gemini API 設定</h3>
+              <h3>AI 引擎設定（本地模型 / Gemini）</h3>
               <p class="setting-hint">
-                API Key 僅儲存在本機 <code>manga_reader/data/settings.json</code>，或由環境變數 <code>GEMINI_API_KEY</code> 讀取。
+                可自由切換「本地／Tailscale 遠端自架 OpenAI 相容模型（llama.cpp、Ollama、LM Studio、vLLM、MLX）」或「Google Gemini API」。設定與金鑰僅儲存於本機 <code>data/settings.json</code>。
               </p>
               <div class="form-row">
-                <label for="setting-api-key">Gemini API Key</label>
-                <div class="key-input-wrap">
-                  <input id="setting-api-key" type="password" placeholder="輸入新的 AIza... API Key" autocomplete="off" />
-                  <button id="btn-toggle-key-vis" class="btn btn-ghost btn-sm" type="button">顯示</button>
-                </div>
-                <div id="api-key-status" class="field-status"></div>
+                <label for="setting-provider">AI 引擎來源</label>
+                <select id="setting-provider">
+                  <option value="local">本地 / 遠端自架模型（OpenAI 相容 API：llama.cpp / Tailscale / Ollama / LM Studio）</option>
+                  <option value="gemini">Google Gemini API（雲端）</option>
+                </select>
               </div>
-              <div class="form-row">
-                <label for="setting-model">Gemini 模型</label>
-                <div class="key-input-wrap">
-                  <select id="setting-model" style="flex: 1;">
-                    <option value="gemini-flash-latest">gemini-flash-latest（推薦：自動對應最新 Flash）</option>
-                    <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（高速低成本）</option>
-                    <option value="gemini-3.8-flash">gemini-3.8-flash</option>
-                    <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
-                    <option value="gemini-4-neon">gemini-4-neon</option>
-                    <option value="gemini-4-carbon">gemini-4-carbon</option>
+
+              <!-- Local / Self-hosted OpenAI-compatible Provider Fields -->
+              <div id="local-provider-fields" class="hidden">
+                <div class="form-row">
+                  <label for="setting-local-base">本地 / 遠端 API 網址 (OpenAI Base URL)</label>
+                  <div class="key-input-wrap">
+                    <input id="setting-local-base" type="text" placeholder="例如 http://100.88.71.67:8080/v1 或 http://127.0.0.1:11434/v1" autocomplete="off" />
+                  </div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;">
+                    <button class="chip-btn" type="button" data-local-preset="http://100.88.71.67:8080/v1" title="連線至 Tailscale 遠端 Windows 主機 llama.cpp 伺服器">Tailscale 遠端 (100.88.71.67:8080)</button>
+                    <button class="chip-btn" type="button" data-local-preset="http://127.0.0.1:8080/v1" title="本機 llama-server 預設埠">本機 llama.cpp (:8080)</button>
+                    <button class="chip-btn" type="button" data-local-preset="http://127.0.0.1:11434/v1" title="本機 Ollama 預設埠">Ollama (:11434)</button>
+                    <button class="chip-btn" type="button" data-local-preset="http://127.0.0.1:1234/v1" title="本機 LM Studio 預設埠">LM Studio (:1234)</button>
+                  </div>
+                </div>
+
+                <div class="form-row">
+                  <label for="setting-local-key">本地伺服器 API Key（選填；Ollama / LM Studio 可留空）</label>
+                  <div class="key-input-wrap">
+                    <input id="setting-local-key" type="password" placeholder="若遠端 llama-server 有設 Bearer API Key 請在此輸入" autocomplete="off" />
+                    <button id="btn-toggle-local-key-vis" class="btn btn-ghost btn-sm" type="button">顯示</button>
+                  </div>
+                  <div id="local-api-key-status" class="field-status"></div>
+                </div>
+
+                <div class="form-row">
+                  <label for="setting-local-model">本地模型名稱（若無內嵌 OCR 則需使用支援視覺的 VLM 模型）</label>
+                  <div class="key-input-wrap">
+                    <select id="setting-local-model-select" style="flex: 1;">
+                      <option value="qwen4-35b-a3b">qwen4-35b-a3b（推薦：MoE 極速多模態）</option>
+                      <option value="qwen3.8-27b-uncensored">qwen3.8-27b-uncensored</option>
+                      <option value="qwen3.8-27b">qwen3.8-27b</option>
+                    </select>
+                    <button id="btn-refresh-local-models" class="btn btn-secondary btn-sm" type="button" title="連線至上方 Base URL 測試並讀取伺服器上的可用模型清單">
+                      偵測可用模型 / 測試連線
+                    </button>
+                  </div>
+                  <div class="key-input-wrap" style="margin-top:4px;">
+                    <input id="setting-local-model" type="text" placeholder="或直接輸入模型 ID（例如 qwen4-35b-a3b、qwen2.5vl:7b）" autocomplete="off" />
+                  </div>
+                  <div id="local-model-list-status" class="field-status"></div>
+                </div>
+
+                <div class="form-row">
+                  <label for="setting-local-thinking">本地模型思考模式 (Thinking)</label>
+                  <select id="setting-local-thinking">
+                    <option value="false" selected>關閉思考・極速直出單字與文法 JSON（推薦：速度快 5–10 倍）</option>
+                    <option value="true">開啟深度思考（&lt;think&gt; 推理後再輸出 JSON，耗時較長）</option>
                   </select>
-                  <button id="btn-refresh-models" class="btn btn-secondary btn-sm" type="button" title="透過你的 API Key 即時查詢目前可用模型">
-                    偵測可用模型
-                  </button>
                 </div>
-                <div id="model-list-status" class="field-status"></div>
               </div>
+
+              <!-- Cloud Gemini Provider Fields -->
+              <div id="gemini-provider-fields">
+                <div class="form-row">
+                  <label for="setting-api-key">Gemini API Key</label>
+                  <div class="key-input-wrap">
+                    <input id="setting-api-key" type="password" placeholder="輸入新的 AIza... API Key" autocomplete="off" />
+                    <button id="btn-toggle-key-vis" class="btn btn-ghost btn-sm" type="button">顯示</button>
+                  </div>
+                  <div id="api-key-status" class="field-status"></div>
+                </div>
+                <div class="form-row">
+                  <label for="setting-model">Gemini 模型</label>
+                  <div class="key-input-wrap">
+                    <select id="setting-model" style="flex: 1;">
+                      <option value="gemini-flash-latest">gemini-flash-latest（推薦：自動對應最新 Flash）</option>
+                      <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（高速低成本）</option>
+                      <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                      <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                      <option value="gemini-4-neon">gemini-4-neon</option>
+                      <option value="gemini-4-carbon">gemini-4-carbon</option>
+                    </select>
+                    <button id="btn-refresh-models" class="btn btn-secondary btn-sm" type="button" title="透過你的 API Key 即時查詢目前可用模型">
+                      偵測可用模型
+                    </button>
+                  </div>
+                  <div id="model-list-status" class="field-status"></div>
+                </div>
+              </div>
+
               <div class="form-actions">
                 <button id="btn-save-settings" class="btn btn-primary">儲存設定</button>
-                <button id="btn-clear-key" class="btn btn-ghost btn-danger">清除已存 Key</button>
+                <button id="btn-clear-key" class="btn btn-ghost btn-danger">清除已存 Gemini Key</button>
+                <button id="btn-clear-local-key" class="btn btn-ghost btn-danger hidden">清除已存本地 Key</button>
               </div>
             </div>
 
